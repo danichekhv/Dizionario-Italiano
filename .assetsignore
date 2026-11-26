@@ -1,6 +1,10 @@
 .git
 .gitattributes
 .assetsignore
+.gitignore
+.wrangler/
+.dev.vars
+.dev.vars.*
 wrangler.jsonc
 worker.js
 prompts.js

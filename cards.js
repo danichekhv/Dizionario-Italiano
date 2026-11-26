@@ -1685,14 +1685,48 @@ alter table reviews add column if not exists applied boolean default false;`;
     pushView('decks', id); S.folder = id; S.view = 'decks'; render();
   }
   // ── Действия: колоды ─────────────────────────────────────────────────────────
+  // Название вводим внутри приложения: в отличие от prompt здесь видны контекст,
+  // нормальная валидация, а сохранение работает и по Enter, и кнопкой.
+  let _deckNameResolve = null;
+  function askDeckName({ title, current = '', description = '', submit = 'Сохранить' }) {
+    const m = cardsModal();
+    if (_deckNameResolve) { const pending = _deckNameResolve; _deckNameResolve = null; pending(null); }
+    m._returnFocus = document.activeElement;
+    m.innerHTML = `<div class="cards-modal-box deck-name-dialog" role="dialog" aria-modal="true" aria-labelledby="deckNameTitle">
+        <div class="cards-title small" id="deckNameTitle">${esc(title)}</div>
+        ${description ? `<p class="cards-p deck-dialog-description">${esc(description)}</p>` : ''}
+        <form onsubmit="Cards.submitDeckName();return false" novalidate>
+          <label class="cards-field"><span>Название</span><input id="deckNameInput" value="${esc(current)}" maxlength="120" autocomplete="off" required
+            oninput="this.removeAttribute('aria-invalid');$('deckNameError').hidden=true"></label>
+          <div class="cards-form-error" id="deckNameError" role="alert" hidden>Введите название колоды</div>
+          <div class="cards-actions"><button type="submit" class="cards-btn primary">${esc(submit)}</button><button type="button" class="cards-btn" onclick="Cards.closeModal()">Отмена</button></div>
+        </form>
+      </div>`;
+    m.style.display = 'flex';
+    const input = $('deckNameInput'); input.focus(); input.select();
+    return new Promise(resolve => { _deckNameResolve = resolve; });
+  }
+  function submitDeckName() {
+    if (!_deckNameResolve) return;
+    const input = $('deckNameInput'), name = input.value.trim();
+    if (!name) {
+      input.setAttribute('aria-invalid', 'true'); $('deckNameError').hidden = false; input.focus(); return;
+    }
+    const done = _deckNameResolve; _deckNameResolve = null;
+    closeModal(); done(name);
+  }
   async function newDeck(parentId) {
-    const name = prompt(parentId ? `Название подколоды в «${deckById(parentId).name}»:` : 'Название колоды:');
-    if (!name || !name.trim()) return;
+    const name = await askDeckName({
+      title: parentId ? 'Новая подколода' : 'Новая колода',
+      description: parentId ? `Внутри: ${deckPath(parentId)}` : 'Название можно будет изменить позже.',
+      submit: 'Создать'
+    });
+    if (!name) return;
     // Подколода берёт язык родителя, спрашиваем только про новую колоду верхнего уровня
-    const lang = !parentId && S.hasLang ? await askLang(`На каком языке слова в «${name.trim()}»?`, 'it') : null;
+    const lang = !parentId && S.hasLang ? await askLang(`На каком языке слова в «${name}»?`, 'it') : null;
     if (!parentId && S.hasLang && !lang) return;
     // Колоду создают, чтобы что-то в неё положить, — сразу заходим внутрь, а не показываем список
-    try { const [d] = await sb('decks', { method: 'POST', body: { name: name.trim(), parent_id: parentId || null, ...(lang ? { lang } : {}) } }); S.decks.push(d); openDeck(d.id); }
+    try { const [d] = await sb('decks', { method: 'POST', body: { name, parent_id: parentId || null, ...(lang ? { lang } : {}) } }); S.decks.push(d); openDeck(d.id); }
     catch (e) { showToast('⚠ ' + e.message); }
   }
   // Выбор языка: промис вернёт код языка, а при закрытии окна мимо кнопок просто не разрешится
@@ -1717,8 +1751,11 @@ alter table reviews add column if not exists applied boolean default false;`;
     } catch (e) { showToast('⚠ ' + e.message); }
   }
   async function renameDeck(id) {
-    const d = deckById(id); const name = prompt('Новое название:', d.name); if (!name || !name.trim() || name.trim() === d.name) return;
-    try { await sb(`decks?id=eq.${id}`, { method: 'PATCH', body: { name: name.trim() } }); d.name = name.trim(); render(); } catch (e) { showToast('⚠ ' + e.message); }
+    const d = deckById(id);
+    const name = await askDeckName({ title: 'Переименовать колоду', current: d.name, description: deckPath(id), submit: 'Сохранить' });
+    if (!name || name === d.name) return;
+    try { await sb(`decks?id=eq.${id}`, { method: 'PATCH', body: { name } }); d.name = name; render(); }
+    catch (e) { showToast('⚠ ' + e.message); }
   }
   async function deleteDeck(id) {
     const d = deckById(id); const n = notesInDeck(id).length;
@@ -2070,11 +2107,56 @@ alter table reviews add column if not exists applied boolean default false;`;
     const tag = prompt('Какой тег убрать у выделенных?'); if (!tag || !tag.trim()) return; const t = tag.trim().replace(/^#/, '');
     try { await patchNotes([...S.browseSelected], n => ({ tags: (n.tags || []).filter(x => x !== t) })); render(); } catch (e) { showToast('⚠ ' + e.message); }
   }
-  async function moveSelected() {
-    const options = S.decks.map(d => `${deckPath(d.id)}`); const choice = prompt('В какую колоду переместить? Введите название:\n' + options.join('\n'));
-    if (!choice) return; const target = S.decks.find(d => deckPath(d.id).toLowerCase() === choice.trim().toLowerCase() || d.name.toLowerCase() === choice.trim().toLowerCase());
-    if (!target) { showToast('Колода не найдена'); return; }
-    try { await patchNotes([...S.browseSelected], () => ({ deck_id: target.id })); S.browseSelected.clear(); render(); } catch (e) { showToast('⚠ ' + e.message); }
+  let _moveNoteIds = [], _moveBusy = false;
+  function moveDeckRows(query = '') {
+    const q = normFind(query).trim(), rows = [];
+    const walk = (pid, depth) => childrenOf(pid).forEach(d => {
+      const path = deckPath(d.id);
+      if (!q || normFind(path).includes(q)) {
+        const already = _moveNoteIds.length > 0 && _moveNoteIds.every(id => (noteById(id) || {}).deck_id === d.id);
+        const count = notesInDeck(d.id).length;
+        rows.push(`<button class="deck-pick" style="--depth:${depth}" onclick="Cards.moveSelectedTo('${d.id}')" ${already ? 'disabled' : ''}>
+          ${esc(d.name)}<span>${already ? 'уже здесь' : `${count} ${pluralRu(count, 'слово', 'слова', 'слов')}`}</span></button>`);
+      }
+      walk(d.id, depth + 1);
+    });
+    walk(null, 0);
+    return rows.join('') || '<div class="cards-empty deck-move-empty">Ничего не найдено</div>';
+  }
+  function moveSelected() {
+    if (!S.browseSelected.size) return;
+    _moveNoteIds = [...S.browseSelected]; _moveBusy = false;
+    const m = cardsModal(), n = _moveNoteIds.length;
+    m._returnFocus = document.activeElement;
+    m.innerHTML = `<div class="cards-modal-box deck-move-dialog" role="dialog" aria-modal="true" aria-labelledby="moveDeckTitle">
+        <div class="cards-title small" id="moveDeckTitle">Перенос карточек</div>
+        <p class="cards-p deck-dialog-description">Выбрано: ${n} ${pluralRu(n, 'слово', 'слова', 'слов')}. Обе карточки каждого слова и их прогресс сохранятся.</p>
+        <label class="cards-field"><span>Найти колоду</span><input id="moveDeckSearch" autocomplete="off" placeholder="Название или путь" oninput="Cards.filterMoveDecks(this.value)"></label>
+        <div class="deck-pick-list deck-move-list" id="moveDeckList">${moveDeckRows()}</div>
+        <div class="cards-form-error" id="moveDeckError" role="alert" hidden></div>
+        <div class="cards-actions"><button type="button" class="cards-btn" onclick="Cards.closeModal()">Отмена</button></div>
+      </div>`;
+    m.style.display = 'flex';
+    $('moveDeckSearch').focus();
+  }
+  function filterMoveDecks(query) {
+    if (!_moveBusy) $('moveDeckList').innerHTML = moveDeckRows(query);
+  }
+  async function moveSelectedTo(deckId) {
+    const target = deckById(deckId); if (!target || !_moveNoteIds.length || _moveBusy) return;
+    _moveBusy = true;
+    const list = $('moveDeckList'); list.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    $('moveDeckSearch').disabled = true; $('moveDeckError').hidden = true;
+    try {
+      const count = _moveNoteIds.length;
+      await patchNotes(_moveNoteIds, () => ({ deck_id: target.id }));
+      _moveNoteIds = []; closeModal(); S.browseSelected.clear(); render();
+      showToast(`✓ Перенесено ${count} ${pluralRu(count, 'слово', 'слова', 'слов')} → ${deckPath(target.id)}`);
+    } catch (e) {
+      _moveBusy = false; $('moveDeckSearch').disabled = false;
+      const error = $('moveDeckError'); error.textContent = 'Не удалось перенести: ' + e.message; error.hidden = false;
+      filterMoveDecks($('moveDeckSearch').value);
+    }
   }
   async function deleteSelected() {
     const ids = [...S.browseSelected]; if (!ids.length || !confirm(`Удалить ${ids.length} слов вместе с карточками?`)) return;
@@ -2090,7 +2172,16 @@ alter table reviews add column if not exists applied boolean default false;`;
     if (!m) {
       m = document.createElement('div'); m.id = 'cardsModal'; m.className = 'cards-modal'; m.style.display = 'none';
       m.addEventListener('click', e => { if (e.target === m) closeModal(); });
-      m.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); closeModal(); } });
+      m.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(); return; }
+        if (e.key !== 'Tab') return;
+        const focusable = [...m.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+          .filter(el => el.getClientRects().length);
+        if (!focusable.length) return;
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      });
       document.body.appendChild(m);
     }
     return m;
@@ -2181,7 +2272,16 @@ alter table reviews add column if not exists applied boolean default false;`;
       Object.assign(n, body); render(); showToast('✓ Карточка пересобрана');
     } catch (e) { showToast('⚠ ' + e.message); }
   }
-  const closeModal = () => { const m = $('cardsModal'); if (m) m.style.display = 'none'; };
+  const closeModal = () => {
+    const m = $('cardsModal');
+    if (_deckNameResolve) { const done = _deckNameResolve; _deckNameResolve = null; done(null); }
+    _moveNoteIds = []; _moveBusy = false;
+    if (m) {
+      m.style.display = 'none';
+      const back = m._returnFocus; m._returnFocus = null;
+      if (back && back.isConnected) back.focus();
+    }
+  };
 
   // ── Добавление слов из словаря и избранного ─────────────────────────────────
   // Словарная статья → заметка колоды: перевод, транскрипция, первый пример и первое значение
@@ -2264,8 +2364,9 @@ alter table reviews add column if not exists applied boolean default false;`;
     });
   }
   async function pickNewDeck() {
-    const name = prompt('Название новой колоды:'); if (!name || !name.trim()) return;
-    try { const [d] = await sb('decks', { method: 'POST', body: { name: name.trim(), parent_id: null } }); S.decks.push(d); await pickDeck(d.id); }
+    const name = await askDeckName({ title: 'Новая колода', description: 'В неё будут добавлены выбранные слова.', submit: 'Создать' });
+    if (!name) return;
+    try { const [d] = await sb('decks', { method: 'POST', body: { name, parent_id: null } }); S.decks.push(d); await pickDeck(d.id); }
     catch (e) { showToast('⚠ ' + e.message); }
   }
 
@@ -2507,7 +2608,7 @@ alter table reviews add column if not exists applied boolean default false;`;
     setTagFilter(t) { S.tagFilter = t; S.browseSelected.clear(); render(); },
     selectNote(id, v) { if (v) S.browseSelected.add(id); else S.browseSelected.delete(id); render(); },
     selectAll(v) { S.browseSelected.clear(); if (v) currentNotes().forEach(n => S.browseSelected.add(n.id)); render(); },
-    tagSelected, untagSelected, moveSelected, deleteSelected, editNote, editCurrent, saveNote, closeModal, editItem, saveItem, dropItem, rebuildNote,
+    tagSelected, untagSelected, moveSelected, moveSelectedTo, filterMoveDecks, submitDeckName, deleteSelected, editNote, editCurrent, saveNote, closeModal, editItem, saveItem, dropItem, rebuildNote,
     addEntries, pickDeck, pickNewDeck, closePicker,
     _state: S, _schedule: schedule, _parseLines: parseLines, _fmt: fmtInterval
   };
