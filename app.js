@@ -107,7 +107,7 @@ const SB_H = {
 
 async function sbGet(table, key) {
   try {
-    const col = (table === 'grammar' || table === 'favorites_grammar') ? 'topic' : 'word';
+    const col = table === 'grammar' ? 'topic' : 'word';
     const url = `${SB_URL}/rest/v1/${table}?${col}=eq.${encodeURIComponent(key)}&select=data`;
     const getHeaders = { ...SB_H, "Accept": "application/json" }; // с токеном пользователя, если он вошёл
     const res = await fetch(url, { method: "GET", headers: getHeaders });
@@ -138,7 +138,7 @@ async function sbSave(table, keyCol, keyVal, data) {
   } catch(e) { console.warn("Supabase sbSave exception:", e); return false; }
 }
 
-function showToast(text) {
+function showToast(text, tone) {
   let stack = document.getElementById('toastStack');
   if (!stack) {
     stack = document.createElement('div');
@@ -146,14 +146,112 @@ function showToast(text) {
     stack.className = 'toast-stack';
     document.body.appendChild(stack);
   }
+  const raw = String(text || '').trim();
+  if (!tone) {
+    if (/^[✓✔]/.test(raw)) tone = 'ok';
+    else if (/^[⚠⏳🔒]/.test(raw)) tone = 'warn';
+  }
+  const clean = raw.replace(/^[✓✔⚠⏳🔒⚡]\s*/, '');
   const t = document.createElement('div');
-  t.className = 'cache-toast';
-  t.textContent = text;
+  t.className = 'cache-toast' + (tone ? ' tone-' + tone : '');
+  t.textContent = clean || raw;
   stack.appendChild(t);
-  setTimeout(() => t.remove(), 2500);
+  setTimeout(() => t.remove(), 2600);
 }
 
-function showCacheBadge() { showToast('⚡ из кэша'); }
+// Быстрый ответ из кэша просто открывается мгновенно — отладочный бейдж пользователю не нужен
+function showCacheBadge() {}
+
+// ── Единые встроенные диалоги (замена системных prompt / confirm) ─────────────
+let _uiDialogResolve = null;
+function _uiDialogEl() {
+  let m = document.getElementById('uiDialogModal');
+  if (!m) {
+    m = document.createElement('div');
+    m.id = 'uiDialogModal';
+    m.className = 'cards-modal ui-dialog-modal';
+    m.style.display = 'none';
+    m.style.zIndex = '10005';
+    m.addEventListener('click', e => { if (e.target === m) _closeUiDialog(null); });
+    m.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _closeUiDialog(null); return; }
+      if (e.key !== 'Tab') return;
+      const focusable = [...m.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled])')]
+        .filter(el => el.getClientRects().length);
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
+    document.body.appendChild(m);
+  }
+  return m;
+}
+function _closeUiDialog(result) {
+  const m = document.getElementById('uiDialogModal');
+  const done = _uiDialogResolve; _uiDialogResolve = null;
+  if (m) {
+    m.style.display = 'none';
+    m.innerHTML = '';
+    const back = m._returnFocus; m._returnFocus = null;
+    if (back && back.isConnected) back.focus();
+  }
+  if (done) done(result);
+}
+function uiConfirm({ title, message = '', confirmLabel = 'Подтвердить', cancelLabel = 'Отмена', danger = false }) {
+  if (_uiDialogResolve) _closeUiDialog(false);
+  const m = _uiDialogEl();
+  m._returnFocus = document.activeElement;
+  m.innerHTML = `<div class="cards-modal-box ui-dialog-box" role="dialog" aria-modal="true" aria-labelledby="uiDialogTitle">
+    <div class="cards-title small" id="uiDialogTitle">${escapeHtml(title)}</div>
+    ${message ? `<p class="cards-p deck-dialog-description">${escapeHtml(message)}</p>` : ''}
+    <div class="cards-actions">
+      <button type="button" class="cards-btn ${danger ? 'danger-solid' : 'primary'}" id="uiDialogOk">${escapeHtml(confirmLabel)}</button>
+      <button type="button" class="cards-btn" id="uiDialogCancel">${escapeHtml(cancelLabel)}</button>
+    </div>
+  </div>`;
+  m.style.display = 'flex';
+  const ok = m.querySelector('#uiDialogOk'), cancel = m.querySelector('#uiDialogCancel');
+  ok.addEventListener('click', () => _closeUiDialog(true));
+  cancel.addEventListener('click', () => _closeUiDialog(false));
+  (danger ? cancel : ok).focus();
+  return new Promise(resolve => { _uiDialogResolve = v => resolve(v === true); });
+}
+function uiPrompt({ title, message = '', label = '', value = '', placeholder = '', type = 'text', minLength = 0, allowEmpty = false, submitLabel = 'Сохранить', cancelLabel = 'Отмена' }) {
+  if (_uiDialogResolve) _closeUiDialog(null);
+  const m = _uiDialogEl();
+  m._returnFocus = document.activeElement;
+  m.innerHTML = `<div class="cards-modal-box ui-dialog-box" role="dialog" aria-modal="true" aria-labelledby="uiDialogTitle">
+    <div class="cards-title small" id="uiDialogTitle">${escapeHtml(title)}</div>
+    ${message ? `<p class="cards-p deck-dialog-description">${escapeHtml(message)}</p>` : ''}
+    <form id="uiDialogForm" novalidate>
+      <label class="cards-field">${label ? `<span>${escapeHtml(label)}</span>` : ''}<input id="uiDialogInput" type="${escapeHtml(type)}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" autocomplete="${type === 'password' ? 'new-password' : 'off'}"></label>
+      <div class="cards-form-error" id="uiDialogError" role="alert" hidden></div>
+      <div class="cards-actions">
+        <button type="submit" class="cards-btn primary">${escapeHtml(submitLabel)}</button>
+        <button type="button" class="cards-btn" id="uiDialogCancel">${escapeHtml(cancelLabel)}</button>
+      </div>
+    </form>
+  </div>`;
+  m.style.display = 'flex';
+  const form = m.querySelector('#uiDialogForm'), inp = m.querySelector('#uiDialogInput'), err = m.querySelector('#uiDialogError');
+  m.querySelector('#uiDialogCancel').addEventListener('click', () => _closeUiDialog(null));
+  inp.addEventListener('input', () => { inp.removeAttribute('aria-invalid'); err.hidden = true; });
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    const raw = type === 'password' ? inp.value : inp.value.trim();
+    if (!allowEmpty && !raw) {
+      inp.setAttribute('aria-invalid', 'true'); err.textContent = 'Поле не может быть пустым'; err.hidden = false; inp.focus(); return;
+    }
+    if (minLength && raw.length < minLength) {
+      inp.setAttribute('aria-invalid', 'true'); err.textContent = `Минимум ${minLength} символов`; err.hidden = false; inp.focus(); return;
+    }
+    _closeUiDialog(raw);
+  });
+  inp.focus();
+  if (type !== 'password') inp.select();
+  return new Promise(resolve => { _uiDialogResolve = resolve; });
+}
 
 // ── Состояние ────────────────────────────────────────────────────────────────
 let currentLang = 'it';
@@ -162,63 +260,72 @@ let currentConjugations = {};
 
 const $ = id => document.getElementById(id);
 
+let _navPillReady = false;
+function syncNavPill(instant) {
+  const pill = $('appNavPill');
+  const nav = pill && pill.parentElement;
+  if (!pill || !nav) return;
+  const active = nav.querySelector('.app-nav-btn.active');
+  if (!active || !active.offsetWidth) {
+    pill.style.opacity = '0';
+    return;
+  }
+  const snap = instant || !_navPillReady;
+  if (snap) pill.style.transition = 'none';
+  pill.style.width = active.offsetWidth + 'px';
+  pill.style.transform = `translateX(${active.offsetLeft}px)`;
+  pill.style.opacity = '1';
+  if (snap) {
+    pill.getBoundingClientRect();
+    pill.style.transition = '';
+    _navPillReady = true;
+  }
+}
+window.addEventListener('resize', () => syncNavPill(true));
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => syncNavPill(true));
+
 // ── Обновление шапки и nav под текущий режим ────────────────────────────────
 function applyModeUI(mode) {
   const isGram = mode === 'grammar';
-  const isFav  = mode === 'favorites';
   document.body.classList.toggle('mode-grammar', isGram);
   document.body.classList.toggle('mode-cards', mode === 'cards');
   document.body.classList.toggle('mode-pratica', mode === 'pratica');
-  document.body.classList.toggle('no-search', mode === 'pratica' || mode === 'cards' || mode === 'favorites'); // экраны без строки поиска
+  document.body.classList.toggle('no-search', mode === 'pratica' || mode === 'cards'); // экраны без строки поиска
   $('navDict').classList.toggle('active', mode === 'dict');
   $('navGram').classList.toggle('active', isGram);
   $('navCards').classList.toggle('active', mode === 'cards');
   $('navPratica').classList.toggle('active', mode === 'pratica');
-  $('headerFavBtn').classList.toggle('active', isFav);
-  updateFavFloat(mode);
+  syncNavPill(false);
   if (mode === 'pratica') {
-    $('headerTitle').innerHTML = 'La Pra<em>tica</em>';
     $('langMini').style.display = 'none';
     document.querySelector('.search-area').style.display = 'none';
   } else if (mode === 'cards') {
-    $('headerTitle').innerHTML = 'Le <em>Carte</em>';
-    $('langMini').style.display = 'none';
-    document.querySelector('.search-area').style.display = 'none';
-  } else if (isFav) {
-    $('headerTitle').innerHTML = 'Pre<em>feriti</em>';
     $('langMini').style.display = 'none';
     document.querySelector('.search-area').style.display = 'none';
   } else if (isGram) {
-    $('headerTitle').innerHTML = 'La Gram<em>matica</em>';
-    $('searchInput').placeholder = 'Найти правило: pronomi, congiuntivo…';
+    $('searchInput').placeholder = 'Найти тему: pronomi, verbi…';
     $('langMini').style.display = 'none';
     document.querySelector('.search-area').style.display = 'block';
   } else {
-    $('headerTitle').innerHTML = 'Diziona<em>rio</em>';
     $('searchInput').placeholder = currentLang === 'ru' ? 'Введите русское слово…' : 'Cerca una parola italiana…';
     $('langMini').style.display = 'flex';
     document.querySelector('.search-area').style.display = 'block';
   }
 }
 
-// ── Переключение режима (Словарь / Грамматика / Избранное) ──────────────────
+// ── Переключение режима (Словарь / Грамматика / Карточки / Практика) ─────────
 function switchMode(mode, skipHistoryClear = false) {
+  _lookupSeq++;
   if (!skipHistoryClear) {
     // Смена раздела тоже записывается в историю: «Назад» вернёт прежний экран, даже из другого раздела.
     // showState вызываем до смены currentMode, чтобы закладка запомнила старый режим.
-    if (mode === 'favorites') showState('favorites');
-    else if (mode === 'cards') showState('cards');
+    if (mode === 'cards') showState('cards');
     else if (mode === 'pratica') showState('pratica');
     else if (mode === 'grammar') { $('searchInput').value = ''; showState('gramindex'); }
     else { $('searchInput').value = ''; showState('initial'); }
   }
   currentMode = mode;
   applyModeUI(mode);
-  if (mode === 'favorites' && !skipHistoryClear) {
-    renderFavList(currentFavTab);
-    updateFavCount();
-    return;
-  }
   if (mode === 'cards' && !skipHistoryClear) {
     if (window.Cards) Cards.open();
     return;
@@ -259,8 +366,8 @@ function setLang(lang, opts = {}) {
   updateLangMini();
   $('searchInput').placeholder = lang === 'ru' ? 'Введите русское слово…' : 'Cerca una parola italiana…';
   updateInitialMsg();
-  showState('initial');
   $('searchInput').value = '';
+  if (_currentState !== 'initial') { _suppressHistory = true; showState('initial'); _suppressHistory = false; }
   if (!opts.skipFocus) $('searchInput').focus();
 }
 
@@ -294,8 +401,10 @@ function goBack() {
   performBack();
 }
 
-window.addEventListener('popstate', () => {
-  if (navHistory.length > 0) performBack();
+window.addEventListener('popstate', e => {
+  const target = (e.state && typeof e.state.diz === 'number') ? e.state.diz : 0;
+  // Кнопка «Вперёд» браузера тоже шлёт popstate с target >= navHistory.length — не откатываемся назад
+  if (target < navHistory.length) performBack();
 });
 
 function updateBackBtn() {
@@ -305,12 +414,12 @@ function updateBackBtn() {
 }
 
 // States that should be tracked in history
-const TRACKABLE = ['result','rulist','grammar','favorites','initial'];
+const TRACKABLE = ['result','rulist','grammar','initial'];
 
 function showState(state) {
   // Push history when moving away from a meaningful state to another
   // Don't push if we're going to loading/error (transient states), or if suppressed
-  const pushable = ['result','rulist','grammar','favorites','cards','pratica','gramindex','qa','initial'];
+  const pushable = ['result','rulist','grammar','cards','pratica','gramindex','qa','initial'];
   if (!_suppressHistory && state !== _currentState && pushable.includes(_currentState)) {
     const savedState = _currentState;
     const savedMode = currentMode;
@@ -327,7 +436,6 @@ function showState(state) {
         _suppressHistory = true; showState('result'); _suppressHistory = false;
         currentDictEntry = e; currentDictWord = w;
         $('searchInput').value = e.word || w;
-        checkIfStarred('dict', w);
       });
     } else if (savedState === 'grammar' && currentGramEntry) {
       const g = currentGramEntry; const m = savedMode;
@@ -379,19 +487,10 @@ function showState(state) {
         _suppressHistory = true; showState('pratica'); _suppressHistory = false;
         if (window.Pratica) Pratica.render();
       });
-    } else if (savedState === 'favorites') {
-      const tab = currentFavTab;
-      pushHistory(() => {
-        currentMode = 'favorites';
-        applyModeUI('favorites');
-        _suppressHistory = true; showState('favorites'); _suppressHistory = false;
-        currentFavTab = tab;
-        renderFavList(tab);
-      });
     } else if (savedState === 'initial') {
       // Поиск всегда идёт через 'loading', поэтому фиксируем начальный экран
       // и при уходе в loading — иначе кнопка «Назад» после первого поиска не появится
-      if (['result','rulist','grammar','favorites','cards','pratica','gramindex','qa','loading'].includes(state)) {
+      if (['result','rulist','grammar','cards','pratica','gramindex','qa','loading'].includes(state)) {
         const m = savedMode;
         pushHistory(() => {
           currentMode = m;
@@ -406,7 +505,7 @@ function showState(state) {
   // Подсказка про опечатку живёт ровно один экран ошибки и не должна всплыть над следующим
   const _es = $('errorSuggest'); if (_es) _es.innerHTML = '';
   _currentState = state;
-  ['initialMsg','loadingMsg','errorMsg','resultCard','ruResults','grammarCard','favScreen','cardsScreen','praticaScreen','gramIndexScreen','qaScreen']
+  ['initialMsg','loadingMsg','errorMsg','resultCard','ruResults','grammarCard','cardsScreen','praticaScreen','gramIndexScreen','qaScreen']
     .forEach(id => { const el = $(id); if (el) el.classList.remove('active'); });
   if (state === 'initial')        { $('initialMsg').classList.add('active'); renderHistory(); renderHome(); hideInlineHistory(); }
   else if (state === 'loading')   { $('loadingMsg').classList.add('active'); hideRecent(); hideInlineHistory(); }
@@ -414,7 +513,6 @@ function showState(state) {
   else if (state === 'result')    { $('resultCard').classList.add('active'); hideRecent(); renderInlineHistory('dict'); }
   else if (state === 'rulist')    { $('ruResults').classList.add('active'); hideRecent(); hideInlineHistory(); }
   else if (state === 'grammar')   { $('grammarCard').classList.add('active'); hideRecent(); renderInlineHistory('grammar'); }
-  else if (state === 'favorites') { $('favScreen').classList.add('active'); hideRecent(); hideInlineHistory(); }
   else if (state === 'cards')     { $('cardsScreen').classList.add('active'); hideRecent(); hideInlineHistory(); }
   else if (state === 'pratica')   { $('praticaScreen').classList.add('active'); hideRecent(); hideInlineHistory(); }
   else if (state === 'gramindex') { $('gramIndexScreen').classList.add('active'); hideRecent(); hideInlineHistory(); }
@@ -438,9 +536,9 @@ function anonTrialsUsed() { try { return parseInt(localStorage.getItem('dizionar
 function bumpAnonTrial() { try { localStorage.setItem('dizionario_anon_trials', String(anonTrialsUsed() + 1)); } catch (e) {} }
 function anonTrialsLeft() { return Math.max(0, ANON_TRIAL_LIMIT - anonTrialsUsed()); }
 
-async function backendApi(path, body, retried) {
+async function backendApi(path, body, retried, opts = {}) {
   const loggedIn = !!(window.Auth && Auth.user());
-  if (!loggedIn && anonTrialsLeft() <= 0) {
+  if (!loggedIn && !opts.skipTrialBump && anonTrialsLeft() <= 0) {
     const msg = 'Упс, бесплатные попытки закончились — зарегистрируйтесь, это меньше минуты';
     if (window.Auth) Auth.require(msg);
     throw new Error(msg);
@@ -452,15 +550,15 @@ async function backendApi(path, body, retried) {
     body: JSON.stringify(body)
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && data.expired && loggedIn && !retried && Auth.forceRefresh) { await Auth.forceRefresh(); return backendApi(path, body, true); }
+  if (res.status === 401 && data.expired && loggedIn && !retried && Auth.forceRefresh) { await Auth.forceRefresh(); return backendApi(path, body, true, opts); }
   if (res.status === 401) { if (window.Auth) Auth.require('Войдите, чтобы собирать новые статьи словаря'); throw new Error(data.error || 'Нужно войти в аккаунт'); }
   if (res.status === 403) throw new Error(data.error || 'Доступ ограничен');
   if (res.status === 429) { showToast('⏳ ' + (data.error || 'Дневной лимит исчерпан')); throw new Error(data.error || 'Дневной лимит исчерпан'); }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  if (!loggedIn) bumpAnonTrial();
+  if (!loggedIn && !opts.skipTrialBump) bumpAnonTrial();
   return data;
 }
-async function articleApi(path, body) { return backendApi(`/api/article/${path}`, body); }
+async function articleApi(path, body, opts) { return backendApi(`/api/article/${path}`, body, false, opts); }
 // Шторка: без всплывающих окон и тостов на 401/429 — вызывающий код уже ловит ошибки и молча
 // деградирует (fetchQuickRussian и т.п.), интрузивный попап на каждый промах наведения — это лишнее.
 async function previewApi(path, body) {
@@ -498,40 +596,48 @@ async function streamArticleHybrid(base, ruHint, onText) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '', text = '';
+  const processLine = rawLine => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let chunk;
+    try { chunk = JSON.parse(payload); } catch { return; }
+    if (chunk.error) throw new Error(chunk.error.message);
+    const t = chunk.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+    if (t) { text += t; if (onText) { try { onText(text); } catch(e) {} } }
+  };
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let nl;
     while ((nl = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, nl).trim();
+      processLine(buffer.slice(0, nl));
       buffer = buffer.slice(nl + 1);
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      let chunk;
-      try { chunk = JSON.parse(payload); } catch { continue; }
-      if (chunk.error) throw new Error(chunk.error.message);
-      const t = chunk.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
-      if (t) { text += t; if (onText) { try { onText(text); } catch(e) {} } }
     }
   }
+  buffer += decoder.decode();
+  if (buffer.trim()) processLine(buffer);
   return { extra: extractJson(text), by: res.headers.get('X-LLM') || 'Gemini' };
 }
 
 function extractJson(text) {
-  const objStart = text.indexOf('{');
-  const arrStart = text.indexOf('[');
-  // Pick whichever comes first in the response
+  const s = String(text || '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, '');
+  const objStart = s.indexOf('{'), arrStart = s.indexOf('[');
+  const candidates = [];
   if (arrStart !== -1 && (objStart === -1 || arrStart < objStart)) {
-    const arrEnd = text.lastIndexOf(']');
-    if (arrEnd !== -1) return JSON.parse(text.slice(arrStart, arrEnd + 1));
+    const arrEnd = s.lastIndexOf(']');
+    if (arrEnd > arrStart) candidates.push(s.slice(arrStart, arrEnd + 1));
+    if (objStart !== -1) { const objEnd = s.lastIndexOf('}'); if (objEnd > objStart) candidates.push(s.slice(objStart, objEnd + 1)); }
+  } else {
+    if (objStart !== -1) { const objEnd = s.lastIndexOf('}'); if (objEnd > objStart) candidates.push(s.slice(objStart, objEnd + 1)); }
+    if (arrStart !== -1) { const arrEnd = s.lastIndexOf(']'); if (arrEnd > arrStart) candidates.push(s.slice(arrStart, arrEnd + 1)); }
   }
-  if (objStart !== -1) {
-    const objEnd = text.lastIndexOf('}');
-    if (objEnd !== -1) return JSON.parse(text.slice(objStart, objEnd + 1));
+  for (const cand of candidates) {
+    try { return JSON.parse(cand); } catch (e) {}
   }
-  throw new Error('No JSON found in: ' + text.slice(0, 200));
+  throw new Error('No JSON found in: ' + s.slice(0, 200));
 }
 
 // ── Free Dictionary API (Wiktionary) — быстрые словарные факты без LLM ─────────
@@ -630,20 +736,31 @@ const POS_RU = { sostantivo: 'существительное', verbo: 'глаг�
 // со словами нашего же словаря: по частотному списку на 30 000 половина находок — мусор и рифмы,
 // а среди уже открытых слов на 187 слов набирается дюжина пар и почти все по делу.
 let _wordList = null, _wordListJob = null;
+async function sbFetchPages(query, orderCol) {
+  const page = 1000, all = [];
+  for (let offset = 0; ; offset += page) {
+    const sep = query.includes('?') ? '&' : '?';
+    const res = await fetch(`${SB_URL}/rest/v1/${query}${sep}order=${orderCol}&limit=${page}&offset=${offset}`, { headers: SB_H });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const rows = await res.json();
+    all.push(...(rows || []));
+    if (!rows || rows.length < page) return all;
+  }
+}
 function fetchWordList() {
   if (_wordList) return Promise.resolve(_wordList);
-  return _wordListJob || (_wordListJob = fetch(`${SB_URL}/rest/v1/dictionary?select=word&limit=20000`, { headers: SB_H })
-    .then(r => r.ok ? r.json() : [])
+  return _wordListJob || (_wordListJob = sbFetchPages('dictionary?select=word', 'word')
     .then(rows => (_wordList = rows.map(r => String(r.word || '').toLowerCase()).filter(w => w && !/[\s'’]/.test(w))))
     .catch(() => (_wordList = [])));
 }
-// Расстояние Дамерау—Левенштейна ровно в единицу: замена, вставка или удаление одной буквы
+// Расстояние Дамерау—Левенштейна ровно в единицу: замена, вставка, удаление или перестановка двух соседних букв
 function oneEdit(a, b) {
   if (Math.abs(a.length - b.length) > 1 || a === b) return false;
   let i = 0, j = 0, diff = 0;
   while (i < a.length && j < b.length) {
     if (a[i] === b[j]) { i++; j++; continue; }
     if (++diff > 1) return false;
+    if (a.length === b.length && i + 1 < a.length && a[i] === b[i + 1] && a[i + 1] === b[i]) { i += 2; j += 2; continue; }
     if (a.length > b.length) i++; else if (a.length < b.length) j++; else { i++; j++; }
   }
   return diff + (a.length - i) + (b.length - j) <= 1;
@@ -961,9 +1078,9 @@ async function cleanupRelatedCache() {
   if (!(window.Auth && Auth.user())) { showToast('Нужно войти в аккаунт'); return; }
   showToast('Проверяю кэш…');
   _wordCheckFailed = 0;
-  const res = await fetch(`${SB_URL}/rest/v1/dictionary?select=word,data&limit=2000`, { headers: SB_H });
-  if (!res.ok) { showToast('Не удалось прочитать кэш: HTTP ' + res.status); return; }
-  const rows = await res.json();
+  let rows;
+  try { rows = await sbFetchPages('dictionary?select=word,data', 'word'); }
+  catch (e) { showToast('Не удалось прочитать кэш: ' + e.message); return; }
   let fixed = 0, failed = 0; const removed = new Set(), fake = [];
   for (const row of rows) {
     const d = row.data || {}; let changed = false;
@@ -987,8 +1104,8 @@ async function cleanupRelatedCache() {
   // Слова в своих колодах с кавычками внутри приводим к чистому виду, чтобы карточка вела на нормальную статью
   let notesFixed = 0;
   try {
-    const nres = await fetch(`${SB_URL}/rest/v1/notes?select=id,word&limit=5000`, { headers: SB_H });
-    for (const n of nres.ok ? await nres.json() : []) {
+    const noteRows = await sbFetchPages('notes?select=id,word', 'id');
+    for (const n of noteRows) {
       const clean = cleanQuery(n.word);
       if (clean && clean !== n.word) {
         const r = await fetch(`${SB_URL}/rest/v1/notes?id=eq.${n.id}`, { method: 'PATCH', headers: { ...SB_H, 'Content-Type': 'application/json' }, body: JSON.stringify({ word: clean }) });
@@ -1227,9 +1344,13 @@ function fdBuildConjugations(entry, infinitive) {
 // Артикль по роду и началу слова — в Викисловаре его нет
 function fdArticle(word, gender, plural) {
   const w = (word || '').toLowerCase();
-  const vowel = /^[aeiouàèéìòù]/.test(w);
-  const special = /^(s[bcdfghjklmnpqrstvwxz]|z|gn|ps|pn|x|y|i[aeou])/.test(w);
+  const special = /^(s[bcdfghjklmnpqrstvwxz]|z|gn|ps|pn|x|y|i[aeouàèéòóùú])/.test(w);
+  const vowel = !special && /^[aeiouàáèéìíòóùú]/.test(w);
   if (gender === 'f.') return plural ? 'le' : (vowel ? "l'" : 'la');
+  if (gender === 'm./f.') {
+    if (plural) return (vowel || special) ? 'gli/le' : 'i/le';
+    return vowel ? "l'" : special ? 'lo/la' : 'il/la';
+  }
   if (plural) return (vowel || special) ? 'gli' : 'i';
   return vowel ? "l'" : special ? 'lo' : 'il';
 }
@@ -1569,8 +1690,8 @@ function validateArticle(entry, base) {
 // Проверка второй моделью по фактам Викисловаря и по самим значениям — оба вопроса теперь
 // задаёт бэкенд (worker.js): пишет Claude или Gemini, проверяет всегда другой провайдер, это больше
 // не зависит от того, какие ключи случайно завёл пользователь.
-async function verifyArticle(entry, base) {
-  return articleApi('check', { entry, base });
+async function verifyArticle(entry, base, opts) {
+  return articleApi('check', { entry, base }, opts);
 }
 
 // Перепроверка без перегенерации: статья в кэше уже есть, не хватает только вердикта.
@@ -1649,9 +1770,9 @@ function applyArticleFix(entry, patch) {
 }
 
 // Одна попытка исправления: правка по замечаниям, проверка полноты и новый вердикт от проверяющего.
-// Возвращает статью в том виде, в каком она легла в базу.
-async function fixArticle(word) {
-  const entry = await getArticle(word);
+// Возвращает статью в том виде, в каком она легла в базу (или в памяти, если пользователь аноним).
+async function fixArticle(word, entryArg, opts = {}) {
+  const entry = entryArg || await getArticle(word);
   if (!entry || !entry.word) return null;
   const notes = (entry.checkNotes || []).filter(n => !/^проверка не удалась/.test(n));
   if (entry.status !== 'flagged' || !notes.length) return entry;  // чинить нечего
@@ -1664,7 +1785,7 @@ async function fixArticle(word) {
   }
   let fixed, fixBy;
   try {
-    const { patch, by } = await articleApi('fix', { entry, notes });
+    const { patch, by } = await articleApi('fix', { entry, notes }, opts);
     fixBy = by;
     fixed = applyArticleFix(entry, patch);
     validateArticle(fixed, base);
@@ -1672,12 +1793,12 @@ async function fixArticle(word) {
     // Попытка всё равно потрачена: иначе батч будет вечно спотыкаться об одно и то же слово
     entry.fixTries = (entry.fixTries || 0) + 1;
     entry.checkWarnings = [...(entry.checkWarnings || []), 'исправление не удалось: ' + (e.message || '')];
-    await sbSave('dictionary', 'word', key, entry);
+    if (window.Auth && Auth.user()) await sbSave('dictionary', 'word', key, entry);
     return entry;
   }
   fixed.fixTries = (entry.fixTries || 0) + 1;
   try {
-    const v = applyRuFix(fixed, await verifyArticle(fixed, base));
+    const v = applyRuFix(fixed, await verifyArticle(fixed, base, opts));
     fixed.status = v.ok ? 'checked' : 'flagged';
     fixed.checkNotes = v.errors; fixed.checkWarnings = v.warnings;
     fixed.sources = { ...(fixed.sources || {}), check: v.by, fix: fixBy };
@@ -1687,9 +1808,9 @@ async function fixArticle(word) {
     fixed.status = 'draft'; fixed.checkNotes = ['проверка не удалась: ' + (e.message || '')]; fixed.checkWarnings = [];
     fixed.sources = { ...(fixed.sources || {}), fix: fixBy };
   }
-  await sbSave('dictionary', 'word', key, fixed);
+  if (window.Auth && Auth.user()) await sbSave('dictionary', 'word', key, fixed);
   if (currentDictWord === key && currentDictEntry && normKey(currentDictEntry.word) === key) {
-    currentDictEntry = fixed; renderEntry(fixed);
+    Object.assign(currentDictEntry, fixed); renderEntry(currentDictEntry);
   }
   return fixed;
 }
@@ -1698,24 +1819,26 @@ async function fixArticle(word) {
 // сохранения: её сбой не должен оставить слово без статьи.
 async function finalizeArticle(entry, query, base, opts = {}) {
   const key = normKey(entry.word || query), qk = normKey(query);
+  const canSave = !!(window.Auth && Auth.user());
   entry.pipeline = 2; entry.status = 'draft'; entry.checkNotes = [];
-  const save = async () => { await saveArticle(entry, qk); }; // документ под заголовком, написание запроса — в алиасы
+  const save = async () => { if (canSave) await saveArticle(entry, qk); }; // документ под заголовком, написание запроса — в алиасы
   await save();
   if (!opts.silent && currentDictWord === key) renderEntry(entry);
+  const followOpts = { skipTrialBump: true };
   try {
-    const v = applyRuFix(entry, await verifyArticle(entry, base));
+    const v = applyRuFix(entry, await verifyArticle(entry, base, followOpts));
     entry.status = v.ok ? 'checked' : 'flagged'; entry.checkNotes = v.errors; entry.checkWarnings = v.warnings;
     entry.sources = { ...(entry.sources || {}), check: v.by };
   } catch (e) { entry.checkNotes = ['проверка не удалась: ' + (e.message || '')]; entry.checkWarnings = []; }
   await save();
-  if (!opts.silent && currentDictWord === key && currentDictEntry && String(currentDictEntry.word || '').toLowerCase() === key) {
-    currentDictEntry.status = entry.status; currentDictEntry.checkNotes = entry.checkNotes; currentDictEntry.checkWarnings = entry.checkWarnings; currentDictEntry.sources = entry.sources;
+  if (!opts.silent && currentDictWord === key && currentDictEntry && normKey(currentDictEntry.word) === key) {
+    Object.assign(currentDictEntry, { russian: entry.russian, status: entry.status, checkNotes: entry.checkNotes, checkWarnings: entry.checkWarnings, sources: entry.sources });
     renderSourceLine(currentDictEntry);
   }
   // Нашли расхождения — сразу и чиним: статья на экране и в базе уже есть, правка идёт следом
   // и обновляет обе. Иначе пометка так и лежала бы в кэше, пока владелец не разберёт её руками.
   if (entry.status === 'flagged') {
-    try { const f = await fixArticle(entry.word); if (f) Object.assign(entry, f); }
+    try { const f = await fixArticle(entry.word, entry, followOpts); if (f) Object.assign(entry, f); }
     catch (e) { console.warn('fixArticle:', e); }
   }
   return entry;
@@ -1804,14 +1927,19 @@ async function hybridCleanup(entry, base) {
   return changed;
 }
 
+let _lookupSeq = 0;
+const isCurrentLookup = (seq, headless) => headless || seq === _lookupSeq;
+
 async function lookupWordHybrid(query, base, opts = {}) {
   const key = base.word.toLowerCase();
+  const seq = opts.seq || _lookupSeq;
   // Развилку показываем, только если её попросили: это делает единственное место, где слово
   // вводят руками (doSearch). По ссылке человек уже выбрал слово — открываем статью.
   if (opts.chooser && offerFormsChooser(base, query)) return;
   // На экран сразу всё, что известно без модели: слово, часть речи, род, транскрипция, формы, английский.
   // Русский и определения дописываются по мере ответа, статья не висит пустой.
   if (!opts.headless) {
+    if (!isCurrentLookup(seq)) return;
     renderEntry({ ...base, _pending: true });
     showState('result');
     addToHistory(base.word, 'dict');
@@ -1820,7 +1948,7 @@ async function lookupWordHybrid(query, base, opts = {}) {
     const ruHint = await (opts.ruHintP || ruHintFor(base.word)); // lookupWord обычно уже запустил её параллельно с Викисловарём
     let shownRu = false, shownMeanings = 0;
     const { extra, by } = await streamArticleHybrid(base, ruHint, partial => {
-      if (currentDictWord !== key || !currentDictEntry || !currentDictEntry._pending) return;
+      if (!isCurrentLookup(seq, opts.headless) || currentDictWord !== key || !currentDictEntry || !currentDictEntry._pending) return;
       if (!shownRu) {
         const m = partial.match(/"russian"\s*:\s*\{[^{}]*\}/);
         if (m) { try { const ru = JSON.parse('{' + m[0] + '}').russian; if (ru && ru.main) { shownRu = true; renderEntry({ ...currentDictEntry, russian: ru }); } } catch (e) {} }
@@ -1842,20 +1970,23 @@ async function lookupWordHybrid(query, base, opts = {}) {
       return entry;
     }
     validateArticle(entry, base); // проверка не зависит от связанных слов, транскрипции и транслитерации — их чистим ниже
-    await finalizeArticle(entry, query, base, {});
+    await finalizeArticle(entry, query, base, { silent: !isCurrentLookup(seq) });
     // Статья уже на экране и сохранена: сверку связанных слов, транскрипцию и ловушку транслитерации
     // («мамон» вместо перевода) дочищаем на месте следом, как для статей из кэша (см. lookupWord) —
     // не держим статью в виде «ещё грузится» ради трёх внешних запросов, пока текст уже готов
     hybridCleanup(entry, base).then(changed => {
       if (!changed) return;
-      if (currentDictEntry === entry) renderEntry(entry);
+      if (currentDictWord === key && currentDictEntry && normKey(currentDictEntry.word) === key) {
+        Object.assign(currentDictEntry, { relatedWords: entry.relatedWords, phonetic: entry.phonetic, phoneticApprox: entry.phoneticApprox, phoneticSrc: entry.phoneticSrc, russian: entry.russian });
+        renderEntry(currentDictEntry);
+      }
       if (window.Auth && Auth.user()) sbSave('dictionary', 'word', normKey(entry.word), entry);
     });
     return entry;
   } catch(err) {
     console.error('lookupWordHybrid error:', err);
     if (opts.headless) throw err;
-    if (currentDictWord !== key) return;
+    if (!isCurrentLookup(seq) || currentDictWord !== key) return;
     // Быстрые данные остаются на экране; вместо определений — английские глоссы и причина.
     // В кэш это не уходит: при следующем открытии статья попробует собраться заново.
     const { _pending, ...shown } = currentDictEntry || base;
@@ -1865,7 +1996,7 @@ async function lookupWordHybrid(query, base, opts = {}) {
       ? `Модель вернула неполную статью: ${escapeHtml(err.validation.join(', '))}. Не сохранено — нажмите обновление в шапке, чтобы попробовать ещё раз.`
       : describeApiError(err.message || '');
     $('meaningsContainer').innerHTML = `
-      <div class="definition-text">${base.senses.map(s => makeClickable(s.gloss)).join('; ') || '—'}</div>
+      <div class="definition-text">${base.senses.map(s => escapeHtml(s.gloss)).join('; ') || '—'}</div>
       <div class="pending-error">${why}</div>`;
   }
 }
@@ -1874,10 +2005,12 @@ async function lookupWordHybrid(query, base, opts = {}) {
 async function lookupWord(word, _depth = 0, opts = {}) {
   word = cleanQuery(word);
   if (!word) return;
+  const seq = opts.headless ? 0 : (opts.seq || ++_lookupSeq);
   // headless — конвейер без экрана: для прогона золотого набора и пересборки кэша. Возвращает статью.
   if (!opts.headless) showState('loading');
   // 1. Кэш Supabase — мгновенно
   const cachedWord = opts.force ? null : await getArticle(word);
+  if (!isCurrentLookup(seq, opts.headless)) return;
   if (cachedWord) {
     if (opts.chooser && offerFormsChooser(cachedWord, word)) return;
     try {
@@ -1891,7 +2024,7 @@ async function lookupWord(word, _depth = 0, opts = {}) {
 
   // Выражение из нескольких слов: у Викисловаря статьи нет, а общий промпт со спряжениями и родом
   // тут только вредит — отдельная короткая ветка
-  if (isPhrase(word)) return lookupPhrase(word);
+  if (isPhrase(word)) return lookupPhrase(word, seq);
 
   // Подсказка ru.wiktionary нужна и гибридному пути, и запасному — запускаем её сразу, параллельно
   // с запросом к Викисловарю ниже, а не после него: раньше эти два внешних запроса шли по очереди
@@ -1899,6 +2032,7 @@ async function lookupWord(word, _depth = 0, opts = {}) {
 
   // 2. Викисловарь: транскрипция, формы, спряжения, глоссы — быстро и без LLM
   const fd = await fetchFreeDictionary(word);
+  if (!isCurrentLookup(seq, opts.headless)) return;
   const mapped = fd ? mapFreeDictionary(fd) : null;
   if (mapped && mapped.lemmas) {
     if (opts.headless) return { redirects: mapped.lemmas.map(l => l.lemma) };
@@ -1913,20 +2047,20 @@ async function lookupWord(word, _depth = 0, opts = {}) {
     // Введена словоформа («sono», «mangiato») — переходим к начальной форме
     if (_depth < 2 && mapped.lemma.toLowerCase() !== word.toLowerCase()) {
       showToast(`${word} → ${mapped.lemma}`);
-      return lookupWord(mapped.lemma, _depth + 1);
+      return lookupWord(mapped.lemma, _depth + 1, { ...opts, seq });
     }
   } else if (mapped) {
     // Викисловарь мог поправить написание («citta» → «città») — тогда ранняя подсказка спрашивала
     // не про то слово, и её переспрашиваем заново с канонической формой
     const hintP = mapped.word && mapped.word.toLowerCase() !== word.toLowerCase() ? ruHintFor(mapped.word) : ruHintP;
-    return lookupWordHybrid(word, mapped, { ...opts, ruHintP: hintP });
+    return lookupWordHybrid(word, mapped, { ...opts, ruHintP: hintP, seq });
   }
 
   // 3. Fallback: слова нет в Викисловаре или таблица форм неполная — бэкенд генерирует всё
   try {
     const ruHint = await ruHintP;
     const { entry, by } = await articleApi('fallback', { word, ruHint });
-    if (!entry.word) { if (opts.headless) throw new Error('parola non trovata'); $('errorText').textContent = `"${word}" — слово не найдено`; showState('error'); return; }
+    if (!entry.word) { if (opts.headless) throw new Error('parola non trovata'); if (!isCurrentLookup(seq)) return; $('errorText').textContent = `"${word}" — слово не найдено`; showState('error'); return; }
     entry.relatedWords = await verifyWords(entry.relatedWords);
     entry.partOfSpeech = cleanPos(entry.partOfSpeech);
     // Сноска «также форма слова»: у статей из Викисловаря она строится из его же данных,
@@ -1945,6 +2079,7 @@ async function lookupWord(word, _depth = 0, opts = {}) {
     entry.sources = { structure: 'model', text: entry.llm, ruHint: !!ruHint };
     validateArticle(entry, null); // неполную статью не сохраняем
     if (opts.headless) { await finalizeArticle(entry, word, null, { silent: true }); return entry; }
+    if (!isCurrentLookup(seq)) { await finalizeArticle(entry, word, null, { silent: true }); return entry; }
     if (opts.chooser && offerFormsChooser(entry, word)) { await finalizeArticle(entry, word, null, { silent: true }); return entry; }
     renderEntry(entry);
     showState('result');
@@ -1953,6 +2088,7 @@ async function lookupWord(word, _depth = 0, opts = {}) {
     return entry;
   } catch(err) {
     if (opts.headless) throw err;
+    if (!isCurrentLookup(seq)) return;
     console.error("lookupWord error:", err);
     const msg = err.message || '';
     handleApiError(msg);
@@ -1962,11 +2098,11 @@ async function lookupWord(word, _depth = 0, opts = {}) {
 // ── Устойчивое выражение ──────────────────────────────────────────────────────
 // Модель просим только о смысле: перевод, значение, пример, регистр. Без транскрипции, рода,
 // множественного числа и таблиц спряжения — их у выражения нет, а модель их всё равно выдумывает.
-async function lookupPhrase(phrase) {
+async function lookupPhrase(phrase, seq = ++_lookupSeq) {
   const ipaJob = phrasePhonetic(phrase);
   try {
     const { entry: raw, by } = await backendApi('/api/phrase', { phrase });
-    if (!raw || !raw.word) { $('errorText').textContent = `"${phrase}" — выражение не найдено`; showState('error'); return; }
+    if (!raw || !raw.word) { if (!isCurrentLookup(seq)) return; $('errorText').textContent = `"${phrase}" — выражение не найдено`; showState('error'); return; }
     const entry = {
       word: cleanQuery(raw.word) || phrase, partOfSpeech: cleanPos(raw.partOfSpeech) || 'locuzione', category: raw.category || 'altro',
       gender: null, phonetic: await ipaJob, singular: null, plural: null, conjugations: null,
@@ -1977,11 +2113,14 @@ async function lookupPhrase(phrase) {
       relatedWords: await verifyWords(raw.relatedWords),
       llm: by
     };
-    await saveArticle(entry, phrase);
+    validateArticle(entry, null);
+    if (window.Auth && Auth.user()) await saveArticle(entry, phrase);
+    if (!isCurrentLookup(seq)) return;
     renderEntry(entry);
     showState('result');
     addToHistory(entry.word, 'dict');
   } catch (err) {
+    if (!isCurrentLookup(seq)) return;
     console.error('lookupPhrase error:', err);
     handleApiError(err.message || '');
   }
@@ -2006,21 +2145,17 @@ function handleApiError(msg) {
 // ── Поиск русского слова ──────────────────────────────────────────────────────
 async function lookupRussian(word) {
   if (!word.trim()) return;
+  const seq = ++_lookupSeq;
   showState('loading');
   const q = normKey(word);
   // По какому слову в итоге ищем: форму слова заменяет начальная, и сравнивать переводы надо с ней
   let searched = word.trim(), ruTitle = '', matchKey = q;
-  // Ровно один вариант переведён именно этим словом и статья на него уже есть — открываем её сразу,
-  // а не показываем список из одного знакомого слова и нескольких соседей. Остальные варианты
-  // не теряются: они уходят строкой под заголовком статьи (см. _ruOthers в renderEntry).
-  // Точных попаданий два — смотрим, одним ли словом переведены оба: casa и abitazione оба «дом»,
-  // и выбирать между ними не по чему — открываем более частое. «замок» с castello и serratura
-  // остаётся списком: в статьях там разные переводы, «замок (здание)» и «замок (на двери)».
   const exactOnes = list => list.filter(i => i && i.source === 'кэш' && trVariants(i.shortDefinition).some(x => x.toLowerCase() === matchKey));
   const openOne = async (list, hit) => {
+    if (!isCurrentLookup(seq)) return;
     _ruOthers = { q: word.trim(), word: String(hit.italian || '').toLowerCase(), items: list.filter(i => i !== hit) };
     addToHistory(searched, 'ru');
-    await lookupWord(hit.italian);
+    await lookupWord(hit.italian, 0, { seq });
   };
   // В кэше русских запросов осели варианты, найденные по слову внутри скобки («открывать (дверь,
   // окно)»): пропускаем сохранённый список через то же правило, что и живой поиск
@@ -2045,10 +2180,12 @@ async function lookupRussian(word) {
   }
   if (cachedRu) {
     const list = await freshenRuGlosses(dropStale(cachedRu));
+    if (!isCurrentLookup(seq)) return;
     const ex = exactOnes(list);
     if (list.length === 1) { await openOne(list, list[0]); return; }
     if (ex.length === 1) { await openOne(list, ex[0]); return; }
     if (ex.length > 1 && await sameMainTranslation(ex)) { await openOne(list, await mostFrequent(ex, i => i.italian)); return; }
+    if (!isCurrentLookup(seq)) return;
     addToHistory(searched, 'ru'); renderRuResults(searched, list, ruTitle); showState('rulist'); showCacheBadge(); return;
   }
 
@@ -2085,15 +2222,18 @@ async function lookupRussian(word) {
     } catch (err) { llmError = err; console.error('lookupRussian llm:', err); }
   }
   if (!items.length) {
+    if (!isCurrentLookup(seq)) return;
     if (llmError) { handleApiError(llmError.message || ''); return; }
     $('errorText').textContent = `"${word}" — перевод не найден`; showState('error'); showErrorSuggest(await nearRuWords(q)); return;
   }
   const results = await freshenRuGlosses(await enrichRuItems(items.slice(0, 8)));
-  await sbSave('russian_search', 'word', lemma || q, results); // все формы слова сходятся в одну строку кэша
+  if (window.Auth && Auth.user()) await sbSave('russian_search', 'word', lemma || q, results); // все формы слова сходятся в одну строку кэша
+  if (!isCurrentLookup(seq)) return;
   const exFresh = exactOnes(results);
   if (results.length === 1) { await openOne(results, results[0]); return; }
   if (exFresh.length === 1) { await openOne(results, exFresh[0]); return; }
   if (exFresh.length > 1 && await sameMainTranslation(exFresh)) { await openOne(results, await mostFrequent(exFresh, i => i.italian)); return; }
+  if (!isCurrentLookup(seq)) return;
   addToHistory(searched, 'ru');
   renderRuResults(searched, results, ruTitle);
   showState('rulist');
@@ -2224,10 +2364,15 @@ const grammarKeys = (topic, title) => [...new Set([topic, title].filter(Boolean)
 // сюда больше не долетает вовсе — см. doSearch(), она резолвит через topicByName ещё до вызова.
 async function lookupGrammar(topic, opts = {}) {
   if (!topic.trim()) return;
+  const seq = ++_lookupSeq;
   showState('loading');
   const canon = window.Grammatica ? Grammatica.topicByName(topic) : null;
 
-  const cachedGram = opts.force ? null : await sbGetTopic('grammar', topic.toLowerCase());
+  let cachedGram = opts.force ? null : await sbGetTopic('grammar', topic.toLowerCase());
+  if (!cachedGram && !opts.force && canon && canon.slug !== topic.toLowerCase()) {
+    cachedGram = await sbGetTopic('grammar', canon.slug);
+  }
+  if (!isCurrentLookup(seq)) return;
   if (cachedGram) {
     _gramKeys = canon ? [...new Set([canon.slug, canon.it.toLowerCase()])] : grammarKeys(topic, cachedGram.title);
     renderGrammar(cachedGram); showState('grammar'); showCacheBadge(); addToHistory(cachedGram.title || topic, 'grammar'); return;
@@ -2250,11 +2395,13 @@ async function lookupGrammar(topic, opts = {}) {
     g.relatedTopics = Grammatica.relatedFor(canon);
     _gramKeys = [...new Set([canon.slug, canon.it.toLowerCase()])];
     for (const k of _gramKeys) await sbSave('grammar', 'topic', k, g);
+    if (window.Grammatica) Grammatica.refresh(); // в справочнике тема должна сразу отметиться готовой
+    if (!isCurrentLookup(seq)) return;
     renderGrammar(g);
     showState('grammar');
     addToHistory(g.title || topic, 'grammar');
-    if (window.Grammatica) Grammatica.refresh(); // в справочнике тема должна сразу отметиться готовой
   } catch(err) {
+    if (!isCurrentLookup(seq)) return;
     console.error("lookupGrammar error:", err);
     handleApiError(err.message || '');
   }
@@ -2262,7 +2409,7 @@ async function lookupGrammar(topic, opts = {}) {
 
 // ── Рендер грамматической статьи ─────────────────────────────────────────────
 function parseInline(text) {
-  return (text || '')
+  return escapeHtml(text == null ? '' : String(text))
     .replace(/\\\*/g, '____STAR____')   // protect escaped \*
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
@@ -2281,11 +2428,10 @@ function renderGrammar(g) {
   hero.innerHTML = `
     <div class="hero-actions">
       <button class="hero-action-btn refresh" id="gramRefreshBtn" title="Обновить статью" onclick="refreshEntry('grammar')">${svgIcon('refresh')}</button>
-      <button class="hero-action-btn star" id="gramStarBtn" title="Добавить в избранное" onclick="toggleFav('grammar')">${svgIcon('star')}</button>
     </div>
-    <div class="grammar-topic-badge">${g.category || 'Grammatica'}</div>
+    <div class="grammar-topic-badge">${escapeHtml(g.category || 'Grammatica')}</div>
     <div class="grammar-title">${formatGrammarTitle(g.title || '')}</div>
-    <div class="grammar-subtitle-text">${g.titleRu || ''}</div>
+    <div class="grammar-subtitle-text">${escapeHtml(g.titleRu || '')}</div>
     ${grammarStatusHtml(g)}
   `;
   card.appendChild(hero);
@@ -2428,8 +2574,6 @@ function renderGrammar(g) {
   }
   currentGramEntry = g;
   currentGramTopic = (g.title || '').toLowerCase();
-  setTimeout(() => checkIfStarred('grammar', currentGramTopic), 100);
-  updateFavCount();
 }
 
 function makeSec(label) {
@@ -2444,10 +2588,10 @@ function makeSec(label) {
 
 function formatGrammarTitle(title) {
   // Italicize the last word for style
-  const words = title.trim().split(' ');
-  if (words.length <= 1) return `<em>${title}</em>`;
+  const words = String(title || '').trim().split(' ').filter(Boolean);
+  if (words.length <= 1) return `<em>${escapeHtml(words[0] || '')}</em>`;
   const last = words.pop();
-  return words.join(' ') + ' <em>' + last + '</em>';
+  return escapeHtml(words.join(' ')) + ' <em>' + escapeHtml(last) + '</em>';
 }
 
 // ── Рендер результатов поиска с русского ────────────────────────────────────
@@ -2466,8 +2610,8 @@ function renderRuResults(query, results, titleText) {
     card.className = 'ru-word-card';
     card.innerHTML = `
       <div class="ru-word-left">
-        <div class="ru-word-italian">${item.italian}</div>
-        <div class="ru-word-meta">${[item.partOfSpeech, item.gender, item.shortDefinition].filter(Boolean).join(' · ')}${item.register && item.register !== 'neutro' ? ' · <em>' + item.register + '</em>' : ''}${item.source === 'кэш' ? ' · <em>уже открывали</em>' : item.source === 'словарь' ? ' · <em>Викисловарь</em>' : ''}</div>
+        <div class="ru-word-italian">${escapeHtml(item.italian || '')}</div>
+        <div class="ru-word-meta">${[item.partOfSpeech, item.gender, item.shortDefinition].filter(Boolean).map(escapeHtml).join(' · ')}${item.register && item.register !== 'neutro' ? ' · <em>' + escapeHtml(item.register) + '</em>' : ''}${item.source === 'кэш' ? ' · <em>уже открывали</em>' : item.source === 'словарь' ? ' · <em>Викисловарь</em>' : ''}</div>
       </div>
       <div class="ru-word-arrow">→</div>
     `;
@@ -2486,7 +2630,7 @@ function renderRuResults(query, results, titleText) {
 
 // ── Рендер словарной статьи ───────────────────────────────────────────────────
 function highlightStress(phonetic) {
-  return (phonetic || '').replace(/ˈ([^ˌ\s.]+)/g, (m, syl) => `ˈ<span class="stress">${syl}</span>`);
+  return escapeHtml(phonetic || '').replace(/ˈ([^ˌ\s.]+)/g, (m, syl) => `ˈ<span class="stress">${syl}</span>`);
 }
 
 // Ссылки в строке под заголовком статьи («другие переводы») ведут в свою статью
@@ -2502,7 +2646,6 @@ function renderEntry(e) {
   const sameWord = currentDictWord === (e.word || '').toLowerCase() && currentConjugations === e.conjugations;
   currentDictEntry = e;
   currentDictWord = (e.word || '').toLowerCase();
-  checkIfStarred('dict', (e.word || '').toLowerCase());
   if (!e._pending && !e.unverified && window.Auth) Auth.logView((e.word || '').toLowerCase()); // журнал просмотров, в той же таблице живут личные теги
     $('wordTitle').textContent = e.word;
   $('wordPhonetic').innerHTML = highlightStress(e.phonetic);
@@ -2547,10 +2690,9 @@ function renderEntry(e) {
   // POS_RU объявлен выше: подпись «также существительное» нужна и статье, и превью
   const alsoParts = [];
   if (e.alsoForms && e.alsoForms.length) {
-    alsoParts.push('также форма слова: ' + e.alsoForms.map(l => {
-      const safe = l.lemma.replace(/'/g, "\\'");
-      return `<button type="button" title="${l.desc}" onclick="$('searchInput').value='${safe}'; lookupWord('${safe}')">${l.lemma}</button>`;
-    }).join(', '));
+    alsoParts.push('также форма слова: ' + e.alsoForms.map(l =>
+      `<button type="button" data-w="${escapeHtml(l.lemma || '')}" title="${escapeHtml(l.desc || '')}">${escapeHtml(l.lemma || '')}</button>`
+    ).join(', '));
   }
   (e.homographs || []).forEach(h => {
     const label = POS_RU[(h.partOfSpeech || '').split(' ')[0]] || h.partOfSpeech || 'другое слово';
@@ -2592,7 +2734,7 @@ function renderEntry(e) {
             <span class="word-type-badge">${escapeHtml(cleanPos(h.partOfSpeech))}</span>
             ${h.gender ? `<span class="homograph-gender">${escapeHtml(h.gender)}</span>` : ''}
             ${h.label ? `<span class="usage-tag">${escapeHtml(h.label)}</span>` : ''}
-            ${h.phonetic ? `<span class="homograph-ipa">${highlightStress(escapeHtml(h.phonetic))}</span>` : ''}
+            ${h.phonetic ? `<span class="homograph-ipa">${highlightStress(h.phonetic)}</span>` : ''}
             ${adminVoices ? `<span class="homograph-admin"><button class="usage-edit" onclick="editVoice(${i})">править</button><button class="usage-edit" onclick="deleteVoice(${i})">удалить</button></span>` : ''}
           </div>
           ${h.russian ? `<div class="homograph-ru">${escapeHtml(h.russian)}</div>` : ''}
@@ -2614,15 +2756,20 @@ function renderEntry(e) {
 
   const pluralRow = $('pluralRow');
   if (e.isNoun && e.singular && e.plural) {
+    const fmtArtForm = f => {
+      const art = String(f.article || ''), form = String(f.form || '');
+      const sep = art && !art.endsWith("'") && !art.endsWith('’') ? ' ' : '';
+      return `<em${sep ? '' : ' class="elided"'}>${escapeHtml(art)}</em>${sep}${escapeHtml(form)}`;
+    };
     pluralRow.style.display = 'grid';
     $('pluralForms').innerHTML = `
       <div class="plural-item">
         <div class="plural-item-label">Singolare</div>
-        <div class="plural-item-form"><em>${e.singular.article}</em>${e.singular.form}</div>
+        <div class="plural-item-form">${fmtArtForm(e.singular)}</div>
       </div>
       <div class="plural-item">
         <div class="plural-item-label">Plurale</div>
-        <div class="plural-item-form"><em>${e.plural.article}</em>${e.plural.form}</div>
+        <div class="plural-item-form">${fmtArtForm(e.plural)}</div>
       </div>`;
   } else {
     pluralRow.style.display = 'none';
@@ -2764,7 +2911,7 @@ function renderMoodCards(group, conj) {
     body.style.setProperty('--rows', Math.max(1, Math.ceil(entries.length / 2)));
     entries.forEach(([pronoun, form]) => {
       const row = document.createElement('div'); row.className = 'conj-row';
-      row.innerHTML = `<div class="conj-pronoun">${pronoun}</div><div class="conj-form">${form}</div>`;
+      row.innerHTML = `<div class="conj-pronoun">${escapeHtml(pronoun)}</div><div class="conj-form">${escapeHtml(form)}</div>`;
       body.appendChild(row);
     });
     card.appendChild(body);
@@ -2932,7 +3079,13 @@ async function saveVoice(i) {
 async function deleteVoice(i) {
   const e = currentDictEntry; if (!e || !(e.homographs || [])[i]) return;
   const h = e.homographs[i];
-  if (!confirm(`Удалить «${h.partOfSpeech || ''} ${h.russian || (h.glosses || [])[0] || ''}» из других слов с этим написанием?`)) return;
+  const ok = await uiConfirm({
+    title: 'Удалить статью?',
+    message: `Убрать «${h.partOfSpeech || ''} ${h.russian || (h.glosses || [])[0] || ''}» из других слов с этим написанием?`,
+    confirmLabel: 'Удалить',
+    danger: true
+  });
+  if (!ok) return;
   e.homographs.splice(i, 1);
   renderEntry(e);
   showToast(await saveCurrentEntry() ? '✓ Удалено' : '⚠ Не сохранилось в общей базе');
@@ -2970,41 +3123,17 @@ async function refreshEntry(mode) {
       if (!word) return;
       // Удаление в базе никому не разрешено (общий кэш), поэтому просто генерируем заново и перезаписываем
       await lookupWord(word, 0, { force: true });
-      // Если слово есть в избранном — обновляем и там
-      await updateFavIfStarred('dict', word);
     } else if (mode === 'grammar') {
       const topic = currentGramTopic || '';
       if (!topic) return;
       await lookupGrammar(topic, { force: true });
-      // Если тема есть в избранном — обновляем и там
-      await updateFavIfStarred('grammar', topic);
     }
   } finally {
     if (btn) btn.classList.remove('spinning');
   }
 }
 
-async function updateFavIfStarred(mode, key) {
-  try {
-    const table = mode === 'dict' ? 'favorites_dict' : 'favorites_grammar';
-    const col   = mode === 'dict' ? 'word' : 'topic';
-    // Проверяем — есть ли в избранном
-    const res = await fetch(`${SB_URL}/rest/v1/${table}?${col}=eq.${encodeURIComponent(key)}&select=${col}`, { headers: SB_H });
-    const rows = await res.json();
-    if (!Array.isArray(rows) || rows.length === 0) return; // не в избранном
-    // Обновляем с новыми данными
-    const newData = mode === 'dict' ? currentDictEntry : currentGramEntry;
-    if (!newData) return;
-    await fetch(`${SB_URL}/rest/v1/${table}?on_conflict=user_id,${col}`, {
-      method: 'POST',
-      headers: { ...SB_H, 'Prefer': 'resolution=merge-duplicates' },
-      body: JSON.stringify({ [col]: key, data: newData })
-    });
-  } catch(e) { console.warn('updateFavIfStarred error:', e); }
-}
-
-// ── Избранное ─────────────────────────────────────────────────────────────────
-let currentFavTab = 'words';
+// ── Текущее состояние открытых статей и колоды ────────────────────────────────
 let currentDictEntry = null;
 let currentGramEntry = null;
 let currentDictWord = '';
@@ -3016,229 +3145,17 @@ let _ruOthers = null;
 let currentRuResults = [];
 let currentRuTitle = '';
 
-async function getFavorites(type) {
-  try {
-    const col = type === 'words' ? 'word' : 'topic';
-    const table = type === 'words' ? 'favorites_dict' : 'favorites_grammar';
-    const res = await fetch(`${SB_URL}/rest/v1/${table}?select=*&order=created_at.desc`, { headers: SB_H });
-    const rows = await res.json();
-    return Array.isArray(rows) ? rows : [];
-  } catch(e) { return []; }
-}
-
-async function toggleFav(mode) {
-  if (window.Auth && !Auth.require('Войдите, чтобы сохранять избранное')) return;
-  if (mode === 'dict') {
-    if (!currentDictEntry) return;
-    if (currentDictEntry._pending) { showToast('⏳ дождитесь загрузки статьи'); return; }
-    const btn = document.getElementById('dictStarBtn');
-    const isStarred = btn.classList.contains('starred');
-    if (isStarred) {
-      await fetch(`${SB_URL}/rest/v1/favorites_dict?word=eq.${encodeURIComponent(currentDictWord)}`, { method: 'DELETE', headers: SB_H });
-      btn.classList.remove('starred');
-    } else {
-      await fetch(`${SB_URL}/rest/v1/favorites_dict?on_conflict=user_id,word`, {
-        method: 'POST', headers: { ...SB_H, 'Prefer': 'resolution=merge-duplicates' },
-        body: JSON.stringify({ word: currentDictWord, data: currentDictEntry })
-      });
-      btn.classList.add('starred');
-    }
-    updateFavCount();
-  } else {
-    if (!currentGramEntry) return;
-    const btn = document.getElementById('gramStarBtn');
-    const isStarred = btn.classList.contains('starred');
-    if (isStarred) {
-      await fetch(`${SB_URL}/rest/v1/favorites_grammar?topic=eq.${encodeURIComponent(currentGramTopic)}`, { method: 'DELETE', headers: SB_H });
-      btn.classList.remove('starred');
-    } else {
-      await fetch(`${SB_URL}/rest/v1/favorites_grammar?on_conflict=user_id,topic`, {
-        method: 'POST', headers: { ...SB_H, 'Prefer': 'resolution=merge-duplicates' },
-        body: JSON.stringify({ topic: currentGramTopic, data: currentGramEntry })
-      });
-      btn.classList.add('starred');
-    }
-    updateFavCount();
-  }
-}
-
-async function checkIfStarred(mode, key) {
-  try {
-    const table = mode === 'dict' ? 'favorites_dict' : 'favorites_grammar';
-    const col = mode === 'dict' ? 'word' : 'topic';
-    const btnId = mode === 'dict' ? 'dictStarBtn' : 'gramStarBtn';
-    const res = await fetch(`${SB_URL}/rest/v1/${table}?${col}=eq.${encodeURIComponent(key)}&select=${col}`, { headers: SB_H });
-    const rows = await res.json();
-    const btn = document.getElementById(btnId);
-    const starred = Array.isArray(rows) && rows.length > 0;
-    if (btn) {
-      btn.classList.toggle('starred', starred);
-    }
-  } catch(e) { console.warn('checkIfStarred error:', e); }
-}
-
-function updateFavCount() {} // badge removed
-
-function switchFavTab(tab) {
-  currentFavTab = tab;
-  $('favTabWords').classList.toggle('active', tab === 'words');
-  $('favTabGram').classList.toggle('active', tab === 'grammar');
-  const s = $('favSearch'); if (s) s.value = '';
-  cachedFavRows = [];
-  favSelected.clear();
-  renderFavList(tab);
-}
-
-let cachedFavRows = [];
-
-async function renderFavList(tab) {
-  const list = $('favList');
-  const searchEl = $('favSearch');
-  if (searchEl) searchEl.value = '';
-  list.innerHTML = '<div class="fav-empty" style="font-style:italic;opacity:0.5">Загрузка…</div>';
-  const table = tab === 'words' ? 'favorites_dict' : 'favorites_grammar';
-  const keyCol = tab === 'words' ? 'word' : 'topic';
-  try {
-    const res = await fetch(`${SB_URL}/rest/v1/${table}?select=*&order=created_at.desc`, { headers: SB_H });
-    const rows = await res.json();
-    cachedFavRows = Array.isArray(rows) ? rows : [];
-    list.innerHTML = '';
-    if (cachedFavRows.length === 0) {
-      list.innerHTML = '<div class="fav-empty">Пока ничего не сохранено — нажмите звёздочку на любой статье</div>';
-      _favVisibleKeys = []; updateFavToolbar();
-      return;
-    }
-    renderFavRows(cachedFavRows, tab);
-  } catch(e) { list.innerHTML = '<div class="fav-empty">Ошибка загрузки</div>'; }
-}
-
-function filterFavList() {
-  const q = ($('favSearch')?.value || '').toLowerCase().trim();
-  if (!q) { renderFavRows(cachedFavRows, currentFavTab); return; }
-  const filtered = cachedFavRows.filter(row => {
-    const d = row.data;
-    const searchable = [
-      row.word || row.topic || '',
-      d?.word || d?.title || '',
-      d?.titleRu || '',
-      d?.russian?.main || '',
-      d?.category || '',
-      d?.partOfSpeech || '',
-    ].join(' ').toLowerCase();
-    return searchable.includes(q);
-  });
-  if (filtered.length === 0) {
-    $('favList').innerHTML = `<div class="fav-empty-search">Ничего не найдено по «${q}»</div>`;
-    return;
-  }
-  renderFavRows(filtered, currentFavTab);
-}
-
-// ── Избранное → колоды карточек ──────────────────────────────────────────────
-const favSelected = new Set();
-let _favVisibleKeys = [];
-function toggleFavSelect(key, on) { if (on) favSelected.add(key); else favSelected.delete(key); updateFavToolbar(); }
-function favSelectAll() {
-  const all = _favVisibleKeys.length && _favVisibleKeys.every(k => favSelected.has(k));
-  if (all) favSelected.clear(); else _favVisibleKeys.forEach(k => favSelected.add(k));
-  document.querySelectorAll('#favList .fav-check').forEach(cb => { cb.checked = favSelected.has(cb.dataset.key); });
-  updateFavToolbar();
-}
-function updateFavToolbar() {
-  const tb = $('favToolbar'); if (!tb) return;
-  if (currentFavTab !== 'words' || !_favVisibleKeys.length) { tb.style.display = 'none'; return; }
-  const n = favSelected.size;
-  const all = _favVisibleKeys.every(k => favSelected.has(k));
-  tb.style.display = 'flex';
-  tb.innerHTML = `
-    <button class="cards-btn" onclick="favSelectAll()">${all ? 'Снять выделение' : 'Выбрать все'}</button>
-    <button class="cards-btn primary" ${n ? '' : 'disabled'} onclick="favAddSelectedToDeck()">${svgIcon('plus')} В колоду${n ? ` (${n})` : ''}</button>`;
-}
-function favAddSelectedToDeck() {
-  const entries = cachedFavRows.filter(r => favSelected.has(r.word)).map(r => r.data);
-  if (!entries.length || !window.Cards) return;
-  Cards.addEntries(entries);
-}
-function favAddOneToDeck(event, key) {
-  event.stopPropagation();
-  const row = cachedFavRows.find(r => r.word === key);
-  if (row && window.Cards) Cards.addEntries([row.data]);
-}
 function addEntryToDeck() {
   if (!currentDictEntry || !window.Cards) return;
   if (currentDictEntry._pending) { showToast('⏳ дождитесь загрузки статьи'); return; }
   Cards.addEntries([currentDictEntry]);
 }
 
-function renderFavRows(rows, tab) {
-  const list = $('favList');
-  const keyCol = tab === 'words' ? 'word' : 'topic';
-  list.innerHTML = '';
-  _favVisibleKeys = tab === 'words' ? rows.map(r => r.word) : [];
-  // Выделение не должно ссылаться на слова, которых в списке уже нет
-  [...favSelected].forEach(k => { if (!cachedFavRows.some(r => r.word === k)) favSelected.delete(k); });
-  rows.forEach(row => {
-      const key = row[keyCol];
-      const d = row.data;
-      const card = document.createElement('div');
-      card.className = 'fav-card';
-      if (tab === 'words') {
-        const safeKey = key.replace(/'/g, "\\'");
-        card.innerHTML = `
-          <input type="checkbox" class="fav-check" data-key="${escapeHtml(key)}" ${favSelected.has(key) ? 'checked' : ''} title="Выбрать" onclick="event.stopPropagation()" onchange="toggleFavSelect(this.dataset.key, this.checked)">
-          <div class="fav-card-left">
-            <div class="fav-card-word">${d.word || key}</div>
-            <div class="fav-card-meta">${d.partOfSpeech || ''}${d.gender ? ' · ' + d.gender : ''} · ${d.russian?.main || ''}</div>
-          </div>
-          <div class="fav-card-right">
-            <button class="fav-todeck" title="В колоду карточек" onclick="favAddOneToDeck(event,'${safeKey}')">${svgIcon('plus')} в колоду</button>
-            <button class="fav-remove" title="Удалить" onclick="removeFav(event,'${tab}','${safeKey}')">${svgIcon('x')}</button>
-            <span class="fav-card-arrow">→</span>
-          </div>`;
-        card.onclick = (e) => {
-          if (e.target.classList.contains('fav-remove') || e.target.classList.contains('fav-check') || e.target.classList.contains('fav-todeck')) return;
-          currentMode = 'dict';
-          currentLang = 'it';
-          applyModeUI('dict');
-          updateLangMini();
-          $('searchInput').value = key;
-          currentDictEntry = row.data;
-          currentDictWord = key;
-          renderEntry(row.data);
-          showState('result');
-          checkIfStarred('dict', key);
-        };
-      } else {
-        card.innerHTML = `
-          <div class="fav-card-left">
-            <div class="fav-card-word">${d.title || key}</div>
-            <div class="fav-card-meta">${d.titleRu || ''} · ${d.category || ''}</div>
-          </div>
-          <div class="fav-card-right">
-            <button class="fav-remove" title="Удалить" onclick="removeFav(event,'${tab}','${key.replace(/'/g,"\\'")}')">${svgIcon('x')}</button>
-            <span class="fav-card-arrow">→</span>
-          </div>`;
-        card.onclick = (e) => {
-          if (e.target.classList.contains('fav-remove')) return;
-          currentMode = 'grammar';
-          applyModeUI('grammar');
-          $('searchInput').value = key;
-          renderGrammar(row.data);
-          showState('grammar');
-        };
-      }
-      list.appendChild(card);
-  });
-  updateFavToolbar();
-}
-
-async function removeFav(e, tab, key) {
-  e.stopPropagation();
-  const table = tab === 'words' ? 'favorites_dict' : 'favorites_grammar';
-  const col = tab === 'words' ? 'word' : 'topic';
-  await fetch(`${SB_URL}/rest/v1/${table}?${col}=eq.${encodeURIComponent(key)}`, { method: 'DELETE', headers: SB_H });
-  renderFavList(tab);
-  updateFavCount();
+function clearUserUiState() {
+  _homeRecall = null;
+  _homeRecallRevealed = false;
+  const qb = $('qaBtn'); if (qb) qb.style.display = 'none';
+  const sm = $('sqlModal'); if (sm) sm.style.display = 'none';
 }
 
 // ── Озвучка (Google TTS + fallback Web Speech) ───────────────────────────────
@@ -3249,10 +3166,16 @@ function speakWord() {
   const btn = $('dictSpeakBtn');
   const word = currentDictEntry.word || '';
 
-  // Останавливаем если уже играет
+  // Останавливаем если уже играет (и аудио, и fallback Web Speech)
   if (_ttsAudio && !_ttsAudio.paused) {
     _ttsAudio.pause();
     _ttsAudio.currentTime = 0;
+    _ttsAudio = null;
+    btn.classList.remove('speaking');
+    return;
+  }
+  if (window.speechSynthesis && window.speechSynthesis.speaking) {
+    window.speechSynthesis.cancel();
     btn.classList.remove('speaking');
     return;
   }
@@ -3337,7 +3260,7 @@ function renderHistory() {
       <button class="history-clear" onmousedown="event.preventDefault()" onclick="clearHistory()">очистить</button>
     </div>
     <div class="history-chips">
-      ${h.map(i => `<button class="history-chip" onmousedown="event.preventDefault()" onclick="historyClick('${i.word.replace(/'/g,"\\'")}','${i.mode}')">${i.word}</button>`).join('')}
+      ${h.map(i => `<button class="history-chip" type="button" data-word="${escapeHtml(i.word)}" data-mode="${escapeHtml(i.mode)}" onmousedown="event.preventDefault()" onclick="historyClick(this.dataset.word,this.dataset.mode)">${escapeHtml(i.word)}</button>`).join('')}
     </div>`;
 }
 let _freq = null, _freqLoading = null, _sugIndex = -1, _sugTimer = 0;
@@ -3401,7 +3324,7 @@ async function nearRuWords(q) {
 function showErrorSuggest(words) {
   const el = $('errorSuggest'); if (!el) return;
   el.innerHTML = (words || []).length
-    ? 'может быть, ' + words.map(w => `<button type="button" onclick="pickSuggest('${w}')">${escapeHtml(w)}</button>`).join(' или ') + '?'
+    ? 'может быть, ' + words.map(w => `<button type="button" data-suggest="${escapeHtml(w)}" onclick="pickSuggest(this.dataset.suggest)">${escapeHtml(w)}</button>`).join(' или ') + '?'
     : '';
 }
 // «Свои» слова для русского поиска — это переводы из колод. В карточке стоит «дом; жильё», а
@@ -3432,7 +3355,7 @@ async function renderSuggest() {
     if (!items.length) { hideRecent(); return; }
     _sugIndex = -1;
     sec.innerHTML = `<div class="suggest-list">${items.map(t =>
-      `<button class="suggest-item" onmousedown="event.preventDefault()" onclick="pickSuggest('${t.it.replace(/'/g, "\\'")}')"><span>${escapeHtml(t.it)}</span><span class="suggest-src">${escapeHtml(t.ru)}</span></button>`).join('')}</div>`;
+      `<button class="suggest-item" type="button" data-suggest="${escapeHtml(t.it)}" onmousedown="event.preventDefault()" onclick="pickSuggest(this.dataset.suggest)"><span>${escapeHtml(t.it)}</span><span class="suggest-src">${escapeHtml(t.ru)}</span></button>`).join('')}</div>`;
     showRecentBox(sec);
     return;
   }
@@ -3449,7 +3372,7 @@ async function renderSuggest() {
   if (!items.length) { hideRecent(); return; }
   _sugIndex = -1;
   sec.innerHTML = `<div class="suggest-list">${items.slice(0, 40).map(i =>
-    `<button class="suggest-item" onmousedown="event.preventDefault()" onclick="pickSuggest('${i.w.replace(/'/g, "\\'")}')"><span><b>${escapeHtml(q)}</b>${escapeHtml(i.w.slice(q.length))}</span>${i.src ? `<span class="suggest-src">${i.src}</span>` : ''}</button>`).join('')}</div>`;
+    `<button class="suggest-item" type="button" data-suggest="${escapeHtml(i.w)}" onmousedown="event.preventDefault()" onclick="pickSuggest(this.dataset.suggest)"><span><b>${escapeHtml(q)}</b>${escapeHtml(i.w.slice(q.length))}</span>${i.src ? `<span class="suggest-src">${escapeHtml(i.src)}</span>` : ''}</button>`).join('')}</div>`;
   showRecentBox(sec);
 }
 function pickSuggest(w) { hideRecent(); const inp = $('searchInput'); inp.value = w; inp.blur(); if (currentMode === 'grammar') searchGrammarTopic(w); else if (currentLang === 'ru' && currentMode === 'dict') lookupRussian(w); else lookupWord(w); } // blur прячет клавиатуру на телефоне
@@ -3473,14 +3396,15 @@ function renderInlineHistory(mode) {
   if (!sec) return;
   const h = getHistory().filter(i => i.mode === mode);
   if (h.length === 0) { sec.style.display = 'none'; return; }
-  showRecentBox(sec);
+  sec.style.maxHeight = '';
+  sec.style.display = 'block';
   sec.innerHTML = `
     <div class="history-label">
       <span>Недавние</span>
       <button class="history-clear" onclick="clearHistory()">очистить</button>
     </div>
     <div class="history-chips">
-      ${h.map(i => `<button class="history-chip" onclick="historyClick('${i.word.replace(/'/g,"\\'")}','${i.mode}')">${i.word}</button>`).join('')}
+      ${h.map(i => `<button class="history-chip" type="button" data-word="${escapeHtml(i.word)}" data-mode="${escapeHtml(i.mode)}" onclick="historyClick(this.dataset.word,this.dataset.mode)">${escapeHtml(i.word)}</button>`).join('')}
     </div>`;
 }
 
@@ -3501,14 +3425,15 @@ function historyClick(word, mode) {
 }
 
 // ── Кликабельные слова в примерах ─────────────────────────────────────────────
+// Делим по границам букв (апостроф ' и ’ отделяет проклитику: в «l'azienda» кликается azienda)
+// и экранируем все части, чтобы пользовательские или чужие строки не могли вставить HTML.
 function makeClickable(text) {
   if (!text) return '';
-  return text.replace(/([A-Za-zÀ-öø-ÿ']+)/g, (match) => {
-    const clean = match.replace(/'/g, '');
-    if (clean.length < 3) return match;
-    const escaped = match.replace(/'/g, "\\'");
-    return `<span class="clickable-word" data-word="${match.replace(/"/g, '&quot;')}" onclick="handleWordClick('${escaped}')">${match}</span>`;
-  });
+  return String(text).split(/([A-Za-zÀ-öø-ÿ]+)/).map((part, i) => {
+    if (i % 2 === 0 || part.length < 3) return escapeHtml(part);
+    const safe = escapeHtml(part);
+    return `<span class="clickable-word" data-word="${safe}" onclick="handleWordClick(this.dataset.word)">${safe}</span>`;
+  }).join('');
 }
 
 function handleWordClick(word) {
@@ -3559,46 +3484,6 @@ $('searchInput').addEventListener('keydown', e => {
   if (e.key === 'Enter') { if (open && _sugIndex >= 0) { items[_sugIndex].click(); return; } hideRecent(); doSearch(); }
 });
 
-// ── Floating fav button logic ─────────────────────────────────────────────────
-let _modeBeforeFav = 'dict';
-
-function openFavorites() {
-  if (currentMode !== 'favorites') _modeBeforeFav = currentMode;
-  // showState должен вызываться ДО смены currentMode —
-  // тогда он правильно захватит savedMode = 'dict'/'grammar' в историю
-  showState('favorites');
-  currentMode = 'favorites';
-  applyModeUI('favorites');
-  renderFavList(currentFavTab);
-  updateFavCount();
-}
-
-function favFloatClick() {
-  if (currentMode === 'favorites') {
-    // Если истории нет (избранное открыто первым действием) — просто выходим в прежний режим
-    if (navHistory.length > 0) goBack();
-    else switchMode(_modeBeforeFav);
-  } else {
-    openFavorites();
-  }
-}
-
-
-
-
-function updateFavFloat(mode) {
-  const icon = $('favFloatIcon');
-  const back = $('favFloatBack');
-  if (!icon || !back) return;
-  if (mode === 'favorites') {
-    icon.style.display = 'none';
-    back.style.display = 'block';
-  } else {
-    icon.style.display = 'block';
-    back.style.display = 'none';
-  }
-}
-
 // ── Floating buttons scroll behavior ─────────────────────────────────────────
 (function() {
   let lastScrollY = 0;
@@ -3607,14 +3492,11 @@ function updateFavFloat(mode) {
   window.addEventListener('scroll', () => {
     if (!ticking) {
       requestAnimationFrame(() => {
-        const favBtn = $('favFloatBtn');
         const setBtn = $('settingsFloatBtn');
         const currentY = window.scrollY;
         if (currentY > lastScrollY + 8) {
-          if (favBtn) favBtn.classList.add('hidden');
           if (setBtn) setBtn.classList.add('hidden');
         } else if (currentY < lastScrollY - 8) {
-          if (favBtn) favBtn.classList.remove('hidden');
           if (setBtn) setBtn.classList.remove('hidden');
         }
         lastScrollY = currentY;
@@ -3636,41 +3518,41 @@ let _longPressTimeout = null;
 const _previewCache = {}; // локальный кэш чтобы не дёргать Supabase дважды
 
 function highlightStressPreview(phonetic) {
-  return (phonetic || '').replace(/ˈ([^ˌ\s.]+)/g, (m, syl) => `ˈ<span style="color:var(--terracotta);font-weight:bold">${syl}</span>`);
+  return escapeHtml(phonetic || '').replace(/ˈ([^ˌ\s.]+)/g, (m, syl) => `ˈ<span style="color:var(--terracotta);font-weight:bold">${syl}</span>`);
 }
 
 // Общие куски разметки превью и мобильной шторки (prefix: 'wp' или 'sheet-wp')
 function previewHeaderHtml(d, p) {
   const head = d.formWord && d.word && d.formWord !== d.word
-    ? `${d.formWord}<span class="wp-arrow">→</span>${d.word}`
-    : (d.word || d.formWord || '');
+    ? `${escapeHtml(d.formWord)}<span class="wp-arrow">→</span>${escapeHtml(d.word)}`
+    : escapeHtml(d.word || d.formWord || '');
   // Форма нескольких слов (arti → arto, arte): список вариантов с переводом каждого
   let formOfHtml = '';
   if (d.formOfDetails && d.formOfDetails.length) {
     formOfHtml = `<div class="${p}-formof">форма слов:</div><div class="${p}-formof-list">${d.formOfDetails.map(x =>
-      `<div><b>${x.lemma}</b>${x.pos ? `<span>${x.pos}</span>` : ''}${x.ru ? ` · ${x.ru}` : x.en ? ` · <em>${x.en}</em>` : ''}</div>`).join('')}</div>`;
+      `<div><b>${escapeHtml(x.lemma)}</b>${x.pos ? `<span>${escapeHtml(x.pos)}</span>` : ''}${x.ru ? ` · ${escapeHtml(x.ru)}` : x.en ? ` · <em>${escapeHtml(x.en)}</em>` : ''}</div>`).join('')}</div>`;
   } else if (d.formOf && d.formOf.length > 1) {
-    formOfHtml = `<div class="${p}-formof">форма слов: ${d.formOf.join(', ')}</div>`;
+    formOfHtml = `<div class="${p}-formof">форма слов: ${d.formOf.map(escapeHtml).join(', ')}</div>`;
   }
   // Слово со своей статьёй, которое заодно является формой других слов (specifica → specifico, specificare)
   const alsoHtml = d.alsoForms && d.alsoForms.length
-    ? `<div class="${p}-formof">также: ${d.alsoForms.map(l => `${l.lemma}${l.pos ? ` (${l.pos})` : ''}`).join(', ')}</div>` : '';
+    ? `<div class="${p}-formof">также: ${d.alsoForms.map(l => `${escapeHtml(l.lemma)}${l.pos ? ` (${escapeHtml(l.pos)})` : ''}`).join(', ')}</div>` : '';
   // Омографы в подсказке одной строкой: «также sostantivo: anchor»
   // Подпись как в статье — по-русски. Русского перевода у омографа в лёгких данных нет, и тогда
   // английский глосс идёт курсивом: иначе «physicist (male)» читается как перевод на русский
   const homoHtml = d.homographs && d.homographs.length
-    ? `<div class="${p}-formof">также ${d.homographs.map(h => `${POS_RU[(h.partOfSpeech || '').split(' ')[0]] || h.partOfSpeech || 'другое слово'}${h.russian ? ': ' + h.russian.split(';')[0] : h.glosses && h.glosses[0] ? ': <em>' + h.glosses[0] + '</em>' : ''}`).join('; ')}</div>` : '';
+    ? `<div class="${p}-formof">также ${d.homographs.map(h => `${escapeHtml(POS_RU[(h.partOfSpeech || '').split(' ')[0]] || h.partOfSpeech || 'другое слово')}${h.russian ? ': ' + escapeHtml(h.russian.split(';')[0]) : h.glosses && h.glosses[0] ? ': <em>' + escapeHtml(h.glosses[0]) + '</em>' : ''}`).join('; ')}</div>` : '';
   return `<div class="${p}-word">${head}</div>
     ${formOfHtml}
     ${d.phonetic ? `<div class="${p}-phonetic">${highlightStressPreview(d.phonetic)}</div>` : ''}
     <div class="${p}-badges">
-      ${d.partOfSpeech ? `<span class="${p}-badge">${d.partOfSpeech}</span>` : ''}
-      ${d.category ? `<span class="${p}-badge">${d.category}</span>` : ''}
+      ${d.partOfSpeech ? `<span class="${p}-badge">${escapeHtml(d.partOfSpeech)}</span>` : ''}
+      ${d.category ? `<span class="${p}-badge">${escapeHtml(d.category)}</span>` : ''}
     </div>
     ${alsoHtml}${homoHtml}`;
 }
 function previewRussianHtml(d) {
-  if (d.russian && d.russian.main) return `${d.russian.main}${d.russian.alternatives ? `<br><em>${d.russian.alternatives}</em>` : ''}`;
+  if (d.russian && d.russian.main) return `${escapeHtml(d.russian.main)}${d.russian.alternatives ? `<br><em>${escapeHtml(d.russian.alternatives)}</em>` : ''}`;
   if (d._ruLoading) return `<span class="pending-shimmer short"></span>`;
   if (d._ruFailed) return `<em>перевод недоступен</em>`;
   return '';
@@ -3680,7 +3562,7 @@ function renderPreviewDict(popup, d) {
   popup.innerHTML = `
     ${previewHeaderHtml(d, 'wp')}
     <div class="wp-translation">${previewRussianHtml(d)}</div>
-    ${d.english?.main ? `<div class="wp-en">${d.english.main}</div>` : ''}
+    ${d.english?.main ? `<div class="wp-en">${escapeHtml(d.english.main)}</div>` : ''}
     <button class="wp-add" onclick="addPreviewToDeck()">${svgIcon('deck')} в колоду</button>`;
   positionPreview(popup); // высота изменилась — подгоняем к якорю
 }
@@ -3817,11 +3699,11 @@ function showPreview(el, word, isGrammar) {
     if (isGrammar) {
       const data = q.data;
       popup.innerHTML = `
-        <div class="wp-word">${data.title || word}</div>
+        <div class="wp-word">${escapeHtml(data.title || word)}</div>
         <div class="wp-badges">
-          ${data.category ? `<span class="wp-badge">${data.category}</span>` : ''}
+          ${data.category ? `<span class="wp-badge">${escapeHtml(data.category)}</span>` : ''}
         </div>
-        <div class="wp-translation">${data.titleRu || ''}</div>`;
+        <div class="wp-translation">${escapeHtml(data.titleRu || '')}</div>`;
       positionPreview(popup);
       return;
     }
@@ -3900,9 +3782,9 @@ const _sheetAddBtn = $('sheetAddBtn');
 if (_sheetAddBtn) _sheetAddBtn.addEventListener('click', () => addWordToDeck(_sheetWord, (_previewCache['d:' + _sheetWord.toLowerCase()] || {}).data));
 
 // ── Главная: бенто-плитки ─────────────────────────────────────────────────────
-// Данные плиток из двух мест: сводка колод (Cards.homeSummary) и число избранных (favorites_dict). Сводка кэшируется и обновляется после ответа на карточке,
-// входа и выхода — см. refreshHomeDue. Без входа колод нет, и плитки про них заменяет приглашение.
-let _homeSummary = null, _homeFavCount = null;
+// Данные плиток главной: сводка колод (Cards.homeSummary) и мини-карточка «Освежи в памяти».
+// Сводка кэшируется в localStorage, чтобы первый кадр сразу показывал числа и 7-дневный график.
+let _homeSummary = null, _homeRecall = null, _homeRecallRevealed = false;
 // Главная рисуется последней строкой этого файла, а auth.js подключён после него: в первом кадре
 // window.Auth ещё не существует, и вошедший успевал увидеть вспышку «Войдите». Про вход спрашиваем
 // localStorage напрямую — он читается мгновенно, ещё до того, как auth.js разберёт сессию.
@@ -3919,16 +3801,92 @@ const HOME_CACHE_KEY = 'dizionario_home';
 function loadHomeCache() {
   try {
     const c = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
-    if (c && c.s) { _homeSummary = c.s; _homeFavCount = typeof c.f === 'number' ? c.f : null; }
+    if (c && c.s) { _homeSummary = c.s; if (c.r && c.r.word) _homeRecall = c.r; }
   } catch (e) {}
 }
 function saveHomeCache() {
   try {
-    if (_homeSummary) localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ s: _homeSummary, f: _homeFavCount }));
+    if (_homeSummary) localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ s: _homeSummary, r: _homeRecall }));
     else localStorage.removeItem(HOME_CACHE_KEY);
   } catch (e) {}
 }
 const homePlural = (n, one, few, many) => { const m = n % 10, h = n % 100; return (m === 1 && h !== 11) ? one : (m >= 2 && m <= 4 && (h < 10 || h >= 20)) ? few : many; };
+function revealHomeRecall() {
+  if (!_homeRecall) return;
+  _homeRecallRevealed = true;
+  renderHome();
+}
+function nextHomeRecall() {
+  if (!(window.Cards && Cards.pickRecall)) return;
+  const next = Cards.pickRecall(_homeRecall && _homeRecall.id);
+  if (next) {
+    _homeRecall = next;
+    _homeRecallRevealed = false;
+    saveHomeCache();
+    renderHome();
+  }
+}
+function openHomeRecallWord() {
+  if (!_homeRecall || !_homeRecall.word) return;
+  if (window.Cards && Cards.openNoteArticle) { Cards.openNoteArticle(_homeRecall.word); return; }
+  $('searchInput').value = _homeRecall.word;
+  lookupWord(_homeRecall.word);
+}
+function renderHomeRecallTile(head) {
+  if (!_homeRecall && window.Cards && Cards.pickRecall) {
+    const picked = Cards.pickRecall(null);
+    if (picked) { _homeRecall = picked; _homeRecallRevealed = false; saveHomeCache(); }
+  }
+  const r = _homeRecall;
+  if (!r) {
+    return `<div class="tile home-half home-recall-tile">
+      ${head('book', 'Освежи в памяти')}
+      <div class="tile-sub">Добавьте слова в колоды — здесь появится мини-карточка для быстрой разминки</div>
+    </div>`;
+  }
+  return `<div class="tile home-half home-recall-tile">
+    <div class="tile-head">
+      <div class="tile-icon">${svgIcon('book')}</div>
+      <span class="tile-label">Освежи в памяти</span>
+      <button type="button" class="recall-next-btn" onclick="nextHomeRecall()" title="Другое слово" aria-label="Другое слово">${svgIcon('refresh')}</button>
+    </div>
+    <div class="recall-main">
+      <div class="recall-word-row">
+        <button type="button" class="recall-word" onclick="openHomeRecallWord()" title="Открыть статью">${escapeHtml(r.word)}</button>
+        ${r.phonetic ? `<span class="recall-phonetic">${highlightStress(r.phonetic)}</span>` : ''}
+      </div>
+      ${r.example ? `<div class="recall-example">${escapeHtml(r.example)}</div>` : ''}
+    </div>
+    <div class="recall-foot">
+      ${_homeRecallRevealed
+        ? `<div class="recall-trans">${escapeHtml(r.translation)}</div><button type="button" class="recall-open-link" onclick="openHomeRecallWord()">Статья →</button>`
+        : `<button type="button" class="recall-reveal-btn" onclick="revealHomeRecall()">Показать перевод</button>${r.deck ? `<span class="recall-deck">${escapeHtml(r.deck)}</span>` : ''}`}
+    </div>
+  </div>`;
+}
+function renderHomeStatsTile(s) {
+  const liveWeek = (window.Cards && Cards._state && Cards._state.loaded && Cards.weekActivity) ? Cards.weekActivity(null) : null;
+  const week = liveWeek || ((s && Array.isArray(s.week7) && s.week7.length === 7) ? s.week7 : (window.Cards && Cards.weekActivity ? Cards.weekActivity(null) : []));
+  const weekTotal = week.reduce((sum, d) => sum + (d.count || 0), 0);
+  const max = Math.max(1, ...week.map(d => d.count || 0));
+  const bars = week.map(d => {
+    const pct = d.count ? Math.max(14, Math.round(d.count / max * 100)) : 0;
+    const tip = `${d.date || d.day}: ${d.count ? `${d.count} ${homePlural(d.count, 'повторение', 'повторения', 'повторений')}` : 'без повторений'}`;
+    return `<div class="hw-col${d.today ? ' is-today' : ''}${d.count ? ' has-val' : ''}" title="${escapeHtml(tip)}">
+      <span class="hw-val">${d.count || ''}</span>
+      <div class="hw-track"><i class="hw-bar" style="height:${pct}%"></i></div>
+      <span class="hw-day">${escapeHtml(d.day)}</span>
+    </div>`;
+  }).join('');
+  return `<button class="tile link home-half home-stats-tile" onclick="switchMode('cards'); Cards.stats(null)">
+    <div class="tile-head">
+      <div class="tile-icon">${svgIcon('chart')}</div>
+      <span class="tile-label">Статистика · 7 дней</span>
+      <span class="home-stats-total">${weekTotal} ${homePlural(weekTotal, 'повтор', 'повтора', 'повторов')}</span>
+    </div>
+    <div class="home-week-chart">${bars}</div>
+  </button>`;
+}
 function renderHome() {
   const box = $('homeBento'); if (!box) return;
   const loggedIn = sessionLikely();
@@ -3942,9 +3900,12 @@ function renderHome() {
       <div class="tile-sub">Войдите — и здесь будет видно, сколько слов пора повторить, серия дней и колоды</div>
       <div class="tile-foot"><span class="cards-btn primary">Войти или создать аккаунт</span></div>
     </button>`);
+    tiles.push(`<button class="tile link home-side" onclick="switchMode('grammar')">
+      ${head('type', 'La Grammatica')}
+      <div class="tile-title">Справочник</div>
+      <div class="tile-sub">Времена, предлоги, местоимения и живые примеры</div>
+    </button>`);
   } else if (s) {
-    const repeat = s.learn + s.due, total = repeat + s.newToday;
-    const parts = [repeat ? `${repeat} к повторению` : '', s.newToday ? `${s.newToday} новых` : ''].filter(Boolean).join(' · ');
     tiles.push(`<div class="tile w4 h2 today-tile">${window.Cards && Cards.todayHero ? Cards.todayHero() : ''}</div>`);
     tiles.push(`<div class="tile">
       ${head('trending-up', 'Серия')}
@@ -3957,22 +3918,16 @@ function renderHome() {
       <div class="tile-sub">${homePlural(s.notes, 'слово', 'слова', 'слов')} · выучено ${s.learnedPct}%</div>
       <div class="tile-bar"><i style="width:${s.learnedPct}%"></i></div>
     </div>`);
+    tiles.push(renderHomeRecallTile(head));
+    tiles.push(renderHomeStatsTile(s));
   } else {
     tiles.push(`<div class="tile w4 h2">${head('layers', 'Сегодня')}<div class="tile-sub">Считаю, что пора повторить…</div></div>`);
+    tiles.push(`<button class="tile link home-side" onclick="switchMode('grammar')">
+      ${head('type', 'La Grammatica')}
+      <div class="tile-title">Справочник</div>
+      <div class="tile-sub">Времена, предлоги, местоимения и живые примеры</div>
+    </button>`);
   }
-  // Недавних слов здесь нет: они выпадают под полем поиска, когда оно в фокусе
-  // Со статистикой Избранное делит ряд пополам, а без неё стоит колонкой рядом с большой плиткой
-  const stats = loggedIn && s;
-  tiles.push(`<button class="tile link ${stats ? 'home-half' : 'home-side'}" onclick="openFavorites()">
-    ${head('star', 'Избранное')}
-    <div class="tile-big">${loggedIn && _homeFavCount !== null ? _homeFavCount : '—'}</div>
-    <div class="tile-sub">${loggedIn ? `${homePlural(_homeFavCount || 0, 'сохранённое слово', 'сохранённых слова', 'сохранённых слов')}` : 'избранные слова и правила'}</div>
-  </button>`);
-  if (stats) tiles.push(`<button class="tile link home-half" onclick="switchMode('cards'); Cards.stats(null)">
-    ${head('chart', 'Статистика')}
-    <div class="tile-title">Прогресс</div>
-    <div class="tile-sub">Календарь, прогноз повторений, ответы</div>
-  </button>`);
   box.innerHTML = tiles.join('');
 }
 // Сводка колод для главной и бейдж на вкладке Le Carte; вызывается после ответа на карточке, входа и выхода
@@ -3982,22 +3937,23 @@ async function refreshHomeDue() {
   // нельзя ни показывать, ни запоминать: auth.js позовёт нас ещё раз, когда обновит токен.
   if (sessionStale()) { renderHome(); return; }
   if (!(window.Auth && Auth.user() && window.Cards && Cards.homeSummary)) {
-    _homeSummary = null; _homeFavCount = null;
+    _homeSummary = null; _homeRecall = null; _homeRecallRevealed = false;
     if (window.Auth && !Auth.user()) saveHomeCache(); // вышли из аккаунта — прошлые числа больше не наши
     if (badge) badge.style.display = 'none'; renderHome(); return;
   }
-  const [s, favs] = await Promise.all([
-    Cards.homeSummary().catch(() => null),
-    fetch(`${SB_URL}/rest/v1/favorites_dict?select=word`, { headers: SB_H }).then(r => r.ok ? r.json() : null).catch(() => null)
-  ]);
+  const s = await Cards.homeSummary().catch(() => null);
   // Не дозвонились — оставляем на экране прошлые числа, а не обнуляем их
-  if (s) { _homeSummary = s; _homeFavCount = Array.isArray(favs) ? favs.length : null; saveHomeCache(); }
-  else if (Array.isArray(favs)) _homeFavCount = favs.length;
+  if (s) {
+    _homeSummary = s;
+    if (!_homeRecall && Cards.pickRecall) { _homeRecall = Cards.pickRecall(null); _homeRecallRevealed = false; }
+    saveHomeCache();
+  }
   const total = _homeSummary ? _homeSummary.learn + _homeSummary.due + _homeSummary.newToday : 0;
-  if (badge) { badge.textContent = total; badge.style.display = total ? '' : 'none'; }
+  if (badge) { badge.textContent = total; badge.style.display = total ? '' : 'none'; syncNavPill(true); }
   renderHome();
 }
-window.addEventListener('load', () => refreshHomeDue());
+window.addEventListener('load', () => { syncNavPill(true); refreshHomeDue(); });
+requestAnimationFrame(() => syncNavPill(true));
 loadHomeCache();
 renderHome();
 renderHistory(); // «Недавние» на главной при первой загрузке: иначе список появлялся только после возврата на неё
@@ -4065,11 +4021,11 @@ async function loadSheetData(word, isGrammar, content, token) {
   if (isGrammar) {
     const data = q.data;
     content.innerHTML = `
-      <div class="sheet-wp-word">${data.title || word}</div>
+      <div class="sheet-wp-word">${escapeHtml(data.title || word)}</div>
       <div class="sheet-wp-badges">
-        ${data.category ? `<span class="sheet-wp-badge">${data.category}</span>` : ''}
+        ${data.category ? `<span class="sheet-wp-badge">${escapeHtml(data.category)}</span>` : ''}
       </div>
-      <div class="sheet-wp-translation">${data.titleRu || ''}</div>`;
+      <div class="sheet-wp-translation">${escapeHtml(data.titleRu || '')}</div>`;
     return;
   }
 
@@ -4081,7 +4037,7 @@ function renderSheetDict(container, d) {
   container.innerHTML = `
     ${previewHeaderHtml(d, 'sheet-wp')}
     <div class="sheet-wp-translation">${previewRussianHtml(d)}</div>
-    ${d.english?.main ? `<div class="sheet-wp-en">${d.english.main}</div>` : ''}
+    ${d.english?.main ? `<div class="sheet-wp-en">${escapeHtml(d.english.main)}</div>` : ''}
   `;
 }
 

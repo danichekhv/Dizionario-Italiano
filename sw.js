@@ -2,13 +2,18 @@
 // Оболочка приложения: сеть в приоритете, при отсутствии сети — копия из кэша.
 // Шрифты: кэш в приоритете. Словарные данные (Supabase, Викисловарь): сеть в приоритете,
 // а последний удачный ответ сохраняется, чтобы уже просмотренные слова открывались офлайн.
-const VERSION = 'v195';
+const VERSION = 'v211';
 const SHELL_CACHE = 'shell-' + VERSION;
 const FONT_CACHE = 'fonts-' + VERSION;
 const DATA_CACHE = 'data-' + VERSION;
 const DATA_MAX_ENTRIES = 500;
-const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/it-words.txt', '/cards.js', '/auth.js', '/pratica.js', '/grammatica.js', '/qa.js', '/manifest.json', '/icon-192.png', '/icon-512.png'];
-const DATA_HOSTS = ['freedictionaryapi.com', 'ru.wiktionary.org', 'qmsgumhvbsefpbbkvxgs.supabase.co'];
+const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/it-words.txt', '/ru-words.txt', '/cards.js', '/auth.js', '/pratica.js', '/grammatica.js', '/qa.js', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+const PUBLIC_DATA_HOSTS = ['freedictionaryapi.com', 'ru.wiktionary.org', 'it.wiktionary.org'];
+const SUPABASE_HOST = 'qmsgumhvbsefpbbkvxgs.supabase.co';
+// Личные таблицы (decks, notes, cards, reviews, favorites_*, profiles, word_views) и /auth/v1/*
+// в общий кэш не кладём: Cache API индексирует по URL без учёта Authorization, и при смене
+// аккаунта или выходе чужие данные могли бы отдаться в офлайне.
+const PUBLIC_SB_PATH = /^\/rest\/v1\/(dictionary|word_aliases|russian_search|grammar)(?:$|[/?])/;
 
 self.addEventListener('install', event => {
   event.waitUntil(
@@ -30,7 +35,7 @@ async function networkFirstShell(request) {
   const cache = await caches.open(SHELL_CACHE);
   try {
     const response = await fetch(request);
-    if (response.ok) cache.put(request, response.clone());
+    if (response.status === 200) cache.put(request, response.clone()).catch(() => {});
     return response;
   } catch (err) {
     const hit = await cache.match(request, { ignoreVary: true });
@@ -48,7 +53,7 @@ async function cacheFirst(request, cacheName) {
   const hit = await cache.match(request, { ignoreVary: true });
   if (hit) return hit;
   const response = await fetch(request);
-  if (response.ok) cache.put(request, response.clone());
+  if (response.status === 200) cache.put(request, response.clone()).catch(() => {});
   return response;
 }
 
@@ -56,8 +61,8 @@ async function networkFirstData(request) {
   const cache = await caches.open(DATA_CACHE);
   try {
     const response = await fetch(request);
-    if (response.ok) {
-      cache.put(request, response.clone());
+    if (response.status === 200) {
+      cache.put(request, response.clone()).catch(() => {});
       trimCache(cache);
     }
     return response;
@@ -83,11 +88,12 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin === self.location.origin) {
+    if (url.pathname.startsWith('/api/')) return;
     event.respondWith(networkFirstShell(request));
   } else if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
     event.respondWith(cacheFirst(request, FONT_CACHE));
-  } else if (DATA_HOSTS.includes(url.hostname)) {
+  } else if (PUBLIC_DATA_HOSTS.includes(url.hostname) || (url.hostname === SUPABASE_HOST && PUBLIC_SB_PATH.test(url.pathname))) {
     event.respondWith(networkFirstData(request));
   }
-  // Запросы к Gemini/Groq и озвучке не перехватываем
+  // Личные таблицы Supabase, /auth/v1/*, вызовы моделей и озвучку не кэшируем
 });

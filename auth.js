@@ -86,6 +86,17 @@ alter table reviews add column if not exists user_id uuid default auth.uid();
 alter table reviews add column if not exists source text default 'srs';
 alter table reviews add column if not exists applied boolean default false;
 create index if not exists cards_note_idx on cards(note_id);
+-- Одно направление одного слова может существовать только в одном экземпляре.
+-- Если старая версия сайта уже создала копии, сначала запустите cleanup_card_duplicates.sql.
+do $$
+begin
+  if exists (select 1 from cards group by note_id, direction having count(*) > 1 limit 1) then
+    raise warning 'В cards есть дубликаты: уникальный индекс не создан. Сначала запустите cleanup_card_duplicates.sql';
+  else
+    create unique index if not exists cards_note_direction_uidx on cards(note_id, direction);
+  end if;
+end;
+$$;
 create index if not exists notes_deck_idx on notes(deck_id);
 create index if not exists reviews_at_idx on reviews(reviewed_at);
 
@@ -383,10 +394,17 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
   async function changePassword(password) { if (!session) throw new Error('Нужно войти'); await authFetch('PUT', 'user', { password }, session.access_token); }
   async function signOut(silent) {
     if (session && !silent) authFetch('POST', 'logout', {}, session.access_token).catch(() => {});
-    session = null; clearTimeout(refreshTimer); save(); apply();
+    session = null; clearTimeout(refreshTimer); clearTimeout(colorSaveTimer);
+    viewed.clear(); wordTags = new Map(); tagColors = {}; profileSettings = {};
+    resetTagColors();
+    save(); apply();
+    if (window.Cards && Cards.reset) Cards.reset();
+    if (window.Pratica && Pratica.reset) Pratica.reset();
+    if (window.clearUserUiState) clearUserUiState();
     if (window.refreshHomeDue) refreshHomeDue();
     showToast('Вы вышли из аккаунта');
-    if (typeof _currentState !== 'undefined' && ['favorites', 'cards'].includes(_currentState)) switchMode('dict');
+    if (typeof _currentState !== 'undefined' && ['cards', 'qa', 'pratica'].includes(_currentState)) switchMode('dict');
+    else if (typeof currentDictEntry !== 'undefined' && currentDictEntry && !currentDictEntry._pending) renderEntry(currentDictEntry);
   }
 
   // ── После входа: закрепить старые данные, забрать профиль ────────────────────
@@ -452,7 +470,7 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
     } else {
       box.innerHTML = `${sqlNote}
         <input class="apikey-input auth-input" id="authEmail" type="email" placeholder="почта" autocomplete="email" spellcheck="false">
-        <input class="apikey-input auth-input" id="authPassword" type="password" placeholder="пароль, не короче 6 символов" autocomplete="current-password" onkeydown="if(event.key==='Enter') Auth.signInUi()">
+        <input class="apikey-input auth-input" id="authPassword" type="password" placeholder="пароль (от 6 символов)" autocomplete="current-password" onkeydown="if(event.key==='Enter') Auth.signInUi()">
         <div class="apikey-error" id="authError"></div>
         <div class="auth-actions">
           <button class="cards-btn primary" onclick="Auth.signInUi()">Войти</button>
@@ -481,7 +499,15 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
     try { await resetPassword(email); fieldError('Ссылка для смены пароля отправлена на ' + email); } catch (e) { fieldError(e.message); }
   }
   async function changePasswordUi() {
-    const p = prompt('Новый пароль (не короче 6 символов):'); if (!p) return;
+    const p = await uiPrompt({
+      title: 'Сменить пароль',
+      message: 'Придумайте новый пароль не короче 6 символов.',
+      label: 'Новый пароль',
+      type: 'password',
+      minLength: 6,
+      submitLabel: 'Сохранить'
+    });
+    if (!p) return;
     try { await changePassword(p); showToast('✓ Пароль изменён'); } catch (e) { showToast('⚠ ' + e.message); }
   }
   function showSql() {
@@ -526,7 +552,17 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
     try {
       const user = await authFetch('GET', 'user', undefined, access_token);
       setSession({ access_token, refresh_token, expires_in: parseInt(p.get('expires_in')) || 3600 }, user);
-      if (type === 'recovery') { const np = prompt('Введите новый пароль (не короче 6 символов):'); if (np) { await changePassword(np); showToast('✓ Пароль изменён'); } }
+      if (type === 'recovery') {
+        const np = await uiPrompt({
+          title: 'Новый пароль',
+          message: 'Ссылка подтверждена — введите новый пароль не короче 6 символов.',
+          label: 'Пароль',
+          type: 'password',
+          minLength: 6,
+          submitLabel: 'Сохранить'
+        });
+        if (np) { await changePassword(np); showToast('✓ Пароль изменён'); }
+      }
       await afterLogin();
     } catch (e) { showToast('⚠ Не удалось войти по ссылке: ' + e.message); }
   }
@@ -537,18 +573,29 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
   // свои; это хранится в word_views.tags (только для этого слова и этого пользователя).
   // Новому тегу назначается случайный ещё не занятый цвет, цвета лежат в profiles.settings.tagColors.
   const TAG_PALETTE = ['#c4522a', '#4a7c3a', '#3b64b4', '#b8860b', '#8b5a2b', '#2a8c8c', '#b03a6a', '#6b6b9c', '#c97b3a', '#7a4fa0', '#d95f6a', '#3f9a5a', '#5aa0b8', '#a04fa0', '#7a8a2a', '#c96b8c', '#4f8fc0', '#e08a3a', '#d4a017', '#6a7ab0', '#9c4f8a', '#2f7a6a', '#8a3a3a', '#5b7fd6', '#b5651d', '#3a7a7a', '#7d5aa6', '#a63a5a'];
+  const BASE_TOPIC_COLORS = typeof TOPIC_COLORS !== 'undefined' ? { ...TOPIC_COLORS } : {};
   let wordTags = new Map(), tagColors = {}, profileSettings = {};
   const normTag = s => (s || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 30);
+  function resetTagColors() {
+    if (typeof TOPIC_COLORS === 'undefined') return;
+    Object.keys(TOPIC_COLORS).forEach(k => { if (!(k in BASE_TOPIC_COLORS)) delete TOPIC_COLORS[k]; else TOPIC_COLORS[k] = BASE_TOPIC_COLORS[k]; });
+  }
   function applyTagColors() {
+    resetTagColors();
     Object.entries(tagColors).forEach(([n, c]) => { TOPIC_COLORS[n] = c; });
   }
   async function loadTags() {
     wordTags = new Map();
     if (!session) return;
     try {
-      const res = await fetch(`${SB_URL}/rest/v1/word_views?select=word,tags&limit=5000`, { headers: SB_H });
-      if (!res.ok) return;
-      (await res.json()).forEach(r => { if (Array.isArray(r.tags) && r.tags.length) wordTags.set(r.word, r.tags); });
+      const page = 1000;
+      for (let offset = 0; ; offset += page) {
+        const res = await fetch(`${SB_URL}/rest/v1/word_views?select=word,tags&tags=not.is.null&order=word&limit=${page}&offset=${offset}`, { headers: SB_H });
+        if (!res.ok) return;
+        const rows = await res.json();
+        (rows || []).forEach(r => { if (Array.isArray(r.tags) && r.tags.length) wordTags.set(r.word, r.tags); });
+        if (!rows || rows.length < page) break;
+      }
       // цвета для тегов, которых нет в палитре (например, заведены на другом устройстве до синхронизации)
       wordTags.forEach(tags => tags.forEach(t => { if (!TOPIC_COLORS[t] && !tagColors[t]) ensureColor(t, true); }));
       applyTagColors();
@@ -588,7 +635,14 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
   async function renameTagUi(word, category, index) {
     if (!require('Войдите, чтобы менять теги')) return;
     const tags = tagsFor(word, category).slice();
-    const v = prompt(`Тег для слова «${word}». Оставьте пустым, чтобы убрать:`, tags[index] || '');
+    const v = await uiPrompt({
+      title: 'Изменить тег',
+      message: `Слово «${word}». Оставьте поле пустым, чтобы убрать тег.`,
+      label: 'Тег',
+      value: tags[index] || '',
+      allowEmpty: true,
+      submitLabel: 'Сохранить'
+    });
     if (v === null) return;
     const name = normTag(v);
     try {
@@ -599,7 +653,14 @@ grant execute on function llm_usage_bump_anon(text) to anon;`;
   }
   async function addTagUi(word, category) {
     if (!require('Войдите, чтобы добавлять теги')) return;
-    const v = prompt(`Новый тег для слова «${word}»:`); if (v === null) return;
+    const v = await uiPrompt({
+      title: 'Новый тег',
+      message: `Добавится к слову «${word}».`,
+      label: 'Тег',
+      placeholder: 'например: cucina',
+      submitLabel: 'Добавить'
+    });
+    if (v === null) return;
     const name = normTag(v); if (!name) return;
     const tags = tagsFor(word, category).slice();
     if (tags.includes(name)) { showToast('Такой тег у слова уже есть'); return; }

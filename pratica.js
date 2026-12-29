@@ -9,7 +9,26 @@
     'word-order': 'порядок слов', spelling: 'орфография'
   };
   const LESSICO = 'lessico';
-  const topicList = () => (typeof GRAMMAR_SUGGESTIONS !== 'undefined' ? GRAMMAR_SUGGESTIONS : []).concat(LESSICO);
+  // Канонические темы из закрытого справочника GRAMMAR_TREE: каждая ведёт на реальную тему,
+  // а не на несуществующее обобщённое название.
+  const PRATICA_TOPICS = [
+    'articolo-determinativo-uso', 'articolo-indeterminativo', 'omissione-articolo',
+    'genere-nomi', 'plurale-regolare', 'aggettivi-accordo', 'posizione-aggettivo', 'possessivi',
+    'pronomi-diretti', 'pronomi-indiretti', 'pronomi-combinati', 'particella-ne', 'particella-ci',
+    'pronomi-relativi-che-cui', 'presente-regolari', 'presente-irregolari',
+    'passato-prossimo-ausiliare', 'passato-prossimo-accordo', 'passato-prossimo-vs-imperfetto',
+    'imperfetto', 'futuro-semplice', 'condizionale-presente', 'quando-congiuntivo',
+    'congiuntivo-o-indicativo', 'imperativo-diretto', 'gerundio', 'verbi-riflessivi',
+    'verbi-modali', 'piacere-verbi-simili', 'preposizioni-semplici', 'preposizioni-articolate',
+    'preposizioni-luogo', 'reggenza-verbi', 'ordine-parole', 'negazione', 'discorso-indiretto',
+    'elisione-apostrofo', 'consonanti-doppie'
+  ];
+  const topicList = () => PRATICA_TOPICS.concat(LESSICO);
+  const topicLabel = topic => {
+    if (!topic || topic === LESSICO) return LESSICO;
+    const canon = window.Grammatica && Grammatica.topicByName ? Grammatica.topicByName(topic) : null;
+    return canon ? canon.it : topic;
+  };
 
   const S = { text: '', result: null, loading: false, error: '', missingTable: false, noted: false };
   const root = () => $('praticaScreen');
@@ -43,32 +62,48 @@
   }
 
   // Привязка ошибки к месту в тексте: fragment должен быть точной подстрокой.
-  // Идём слева направо, чтобы повторы не схлопывались в одно место; что не нашлось
-  // или налезло на соседнюю ошибку — просто не подсвечиваем, карточка всё равно будет в списке.
+  // Модель может вернуть замечания не строго по порядку текста, поэтому для уникальных фрагментов
+  // не сдвигаем общий курсор вперёд, а при повторах ищем ближайшее свободное вхождение.
   function anchor(res) {
     const found = [];
+    const overlaps = (s, e) => found.some(m => s < m.end && e > m.start);
+    const allMatches = frag => {
+      const hits = [];
+      let pos = 0;
+      while ((pos = res.text.indexOf(frag, pos)) !== -1) {
+        hits.push(pos);
+        pos += Math.max(1, frag.length);
+      }
+      return hits;
+    };
     let cursor = 0;
     res.issues.forEach((is, i) => {
-      let at = res.text.indexOf(is.fragment, cursor);
-      if (at === -1) at = res.text.indexOf(is.fragment);
-      if (at === -1) return;
+      const hits = allMatches(is.fragment).filter(at => !overlaps(at, at + is.fragment.length));
+      if (!hits.length) return;
+      let at = hits.length === 1 ? hits[0] : (hits.find(p => p >= cursor) ?? hits[0]);
       found.push({ i, start: at, end: at + is.fragment.length });
-      cursor = at + is.fragment.length;
+      if (hits.length > 1 || at >= cursor) cursor = at + is.fragment.length;
     });
     found.sort((a, b) => a.start - b.start);
-    const marks = [];
-    let lastEnd = -1;
-    found.forEach(m => { if (m.start >= lastEnd) { marks.push(m); lastEnd = m.end; } });
-    res.marks = marks;
-    res.anchored = new Set(marks.map(m => m.i));
+    res.marks = found;
+    res.anchored = new Set(found.map(m => m.i));
+  }
+
+  function trimAtBoundary(text, max) {
+    if (text.length <= max) return text;
+    const slice = text.slice(0, max);
+    const sent = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '));
+    if (sent >= max * 0.6) return slice.slice(0, sent + 1).trim();
+    const space = slice.lastIndexOf(' ');
+    return space >= max * 0.7 ? slice.slice(0, space).trim() : slice;
   }
 
   async function analyze() {
     const text = (S.text || '').trim();
     if (!text) { showToast('Вставьте текст на итальянском'); return; }
     if (S.loading) return;
-    const cut = text.slice(0, MAX_CHARS);
-    if (cut.length < text.length) showToast(`Разбираю первые ${MAX_CHARS} знаков`);
+    const cut = trimAtBoundary(text, MAX_CHARS);
+    if (cut.length < text.length) showToast(`Разбираю первые ${cut.length} знаков (до конца фразы)`);
     S.loading = true; S.error = ''; S.result = null; render();
     try {
       const { raw } = await backendApi('/api/pratica', { text: cut, topics: topicList() });
@@ -108,22 +143,8 @@
   }
 
   // ── Разметка текста ──────────────────────────────────────────────────────────
-  // Свой обход вместо makeClickable: текст пользовательский, его надо экранировать,
-  // а экранирование до makeClickable сделало бы кликабельным «amp» внутри &amp;
-  const WORD_RE = /[A-Za-zÀ-öø-ÿ']+/g;
-  function clickableEscaped(text) {
-    let out = '', last = 0, m;
-    WORD_RE.lastIndex = 0;
-    while ((m = WORD_RE.exec(text)) !== null) {
-      out += esc(text.slice(last, m.index));
-      const w = m[0];
-      out += w.replace(/'/g, '').length < 3
-        ? esc(w)
-        : `<span class="clickable-word" data-word="${esc(w)}" onclick="handleWordClick('${w.replace(/'/g, "\\'")}')">${esc(w)}</span>`;
-      last = m.index + w.length;
-    }
-    return out + esc(text.slice(last));
-  }
+  // makeClickable теперь сама экранирует HTML и отделяет проклитики по ' и ’
+  const clickableEscaped = text => makeClickable(text);
 
   function markedTextHtml(res) {
     let out = '', last = 0;
@@ -191,9 +212,10 @@
   function issueHtml(res, i) {
     const is = res.issues[i];
     const added = inDeck(is);
+    const label = topicLabel(is.topic);
     const topicBtn = is.topic === LESSICO
-      ? `<span class="tag-chip">${esc(is.topic)}</span>`
-      : `<button class="tag-chip pr-topic" onclick="Pratica.openTopic('${esc(is.topic).replace(/'/g, "&#39;")}')" title="открыть правило">${esc(is.topic)}</button>`;
+      ? `<span class="tag-chip">${esc(label)}</span>`
+      : `<button class="tag-chip pr-topic" type="button" data-topic="${esc(is.topic)}" onclick="Pratica.openTopic(this.dataset.topic)" title="открыть правило">${esc(label)}</button>`;
     return `
       <div class="pr-issue" id="prIssue${i}">
         <div class="pr-issue-head">
@@ -269,11 +291,28 @@
     window.Cards && Cards.addEntries(words.map(w => ({ word: w })));
   }
 
-  function openTopic(topic) {
+  async function openTopic(topic) {
     if (!topic || topic === LESSICO) return;
-    currentMode = 'grammar'; applyModeUI('grammar');
-    $('searchInput').value = topic;
-    lookupGrammar(topic);
+    const canon = window.Grammatica && Grammatica.topicByName ? Grammatica.topicByName(topic) : null;
+    if (canon) {
+      switchMode('grammar');
+      if (window.Grammatica) {
+        await Grammatica.open();
+        $('searchInput').value = canon.it;
+        Grammatica.openTopic(canon.slug);
+      }
+      return;
+    }
+    // Если пришла тема-раздел (например, из старого лога), открываем справочник на этом разделе
+    const sec = window.Grammatica && Grammatica._tree
+      ? Grammatica._tree.find(s => s.id === topic.toLowerCase() || s.it.toLowerCase() === topic.toLowerCase())
+      : null;
+    switchMode('grammar');
+    if (window.Grammatica) {
+      await Grammatica.open();
+      if (sec) Grammatica.openSection(sec.id);
+      else { $('searchInput').value = topic; Grammatica.setFilter(topic); }
+    }
   }
 
   function jumpTo(i) {

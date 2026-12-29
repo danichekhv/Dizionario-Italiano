@@ -84,7 +84,7 @@ russian.main MUST translate sense 1 of THIS word (the most common sense), never 
 Return ONLY valid JSON, no markdown, no explanation. Schema:
 {
   "word": "canonical form",
-  "partOfSpeech": "EXACTLY ONE of these, never a combination: sostantivo, verbo, aggettivo, avverbio, preposizione, congiunzione, pronome, articolo, interiezione",
+  "partOfSpeech": "EXACTLY ONE of these, never a combination: sostantivo, verbo, aggettivo, avverbio, preposizione, congiunzione, pronome, articolo, interiezione, numerale",
   "category": "${CATEGORY_PROMPT}",
   "gender": "m. / f. / m./f. / null",
   "phonetic": "IPA with ˈ before stressed syllable",
@@ -99,7 +99,7 @@ Return ONLY valid JSON, no markdown, no explanation. Schema:
   "isNoun": true/false,
   "isVerb": true/false,
   "alsoForms": [ { "lemma": "another Italian word this exact spelling is also an inflected form of", "pos": "sostantivo / verbo / aggettivo", "desc": "short Russian note, e.g. «форма глагола puzzare»" } ],
-  "relatedWords": ["слово1", "слово2", "слово3"],
+  "relatedWords": ["parola1", "parola2", "parola3"],
   "conjugations": {
     "Indicativo Presente": {"io":"","tu":"","lui/lei":"","noi":"","voi":"","loro":""},
     "Indicativo Passato Prossimo": {"io":"","tu":"","lui/lei":"","noi":"","voi":"","loro":""},

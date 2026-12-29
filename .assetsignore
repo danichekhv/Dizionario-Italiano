@@ -8,3 +8,11 @@
 wrangler.jsonc
 worker.js
 prompts.js
+cards.test.js
+cleanup_card_duplicates.sql
+dev-server.js
+package.json
+package-lock.json
+.wrangler-electron-compat.cjs
+node_modules/
+.deploy-tools/

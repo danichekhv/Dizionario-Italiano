@@ -19,10 +19,17 @@
   };
 
   // ── Supabase REST ────────────────────────────────────────────────────────────
-  async function sb(path, opts = {}) {
+  let _localMutSeq = 0, _cacheSaveTimer = 0, _loadInflight = null, _syncedOnce = false;
+  function markDirty() {
+    _localMutSeq++;
+    if (typeof clearTimeout === 'function') clearTimeout(_cacheSaveTimer);
+    if (typeof setTimeout === 'function') _cacheSaveTimer = setTimeout(() => { saveCache(); }, 250);
+  }
+  async function sbRaw(path, opts = {}) {
     const method = opts.method || 'GET';
-    const headers = { ...SB_H };
-    if (method === 'POST' || method === 'PATCH') headers['Prefer'] = 'return=representation';
+    const headers = { ...SB_H, ...(opts.headers || {}) };
+    if ((method === 'POST' || method === 'PATCH') && !headers['Prefer']) headers['Prefer'] = 'return=representation';
+    if (method !== 'GET') markDirty();
     const res = await fetch(`${SB_URL}/rest/v1/${path}`, { method, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
     const text = await res.text();
     let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
@@ -30,9 +37,118 @@
       const err = new Error((data && (data.message || data.hint)) || `HTTP ${res.status}`);
       err.code = data && data.code; err.status = res.status; throw err;
     }
-    return data;
+    return { data, headers: res.headers };
+  }
+  async function sb(path, opts = {}) { return (await sbRaw(path, opts)).data; }
+  // Supabase по умолчанию отдаёт не больше 1000 строк за запрос. На первой странице просим
+  // count=exact, чтобы сразу узнать общее число строк и загрузить остальные страницы параллельно.
+  const SB_PAGE = 1000;
+  async function sbAll(path) {
+    const sep = path.includes('?') ? '&' : '?';
+    const first = await sbRaw(`${path}${sep}limit=${SB_PAGE}&offset=0`, { headers: { Prefer: 'count=exact' } });
+    const rows0 = first.data || [];
+    if (rows0.length < SB_PAGE) return rows0;
+    const range = first.headers && typeof first.headers.get === 'function' ? first.headers.get('content-range') : '';
+    const m = range && range.match(/\/(\d+)$/);
+    const total = m ? parseInt(m[1], 10) : 0;
+    if (total > SB_PAGE) {
+      const offsets = [];
+      for (let off = SB_PAGE; off < total; off += SB_PAGE) offsets.push(off);
+      const rest = await Promise.all(offsets.map(off => sb(`${path}${sep}limit=${SB_PAGE}&offset=${off}`)));
+      return rows0.concat(...rest.map(r => r || []));
+    }
+    const all = rows0.slice();
+    for (let offset = SB_PAGE; ; offset += SB_PAGE) {
+      const rows = await sb(`${path}${sep}limit=${SB_PAGE}&offset=${offset}`);
+      all.push(...(rows || []));
+      if (!rows || rows.length < SB_PAGE) return all;
+    }
   }
   const isMissingTable = e => e && (e.code === 'PGRST205' || e.code === '42P01' || /Could not find the table|does not exist/i.test(e.message || ''));
+
+  // ── Локальный снимок в IndexedDB: мгновенное открытие колод до ответа сети ───
+  const IDB_NAME = 'dizionario_cards_cache', IDB_STORE = 'snapshots';
+  function currentUserId() {
+    if (window.Auth && Auth.user && Auth.user()) return Auth.user().id;
+    try { const s = JSON.parse(localStorage.getItem('dizionario_session') || 'null'); return s && s.user && s.user.id || null; } catch (e) { return null; }
+  }
+  function openIdb() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    return new Promise(resolve => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (e) { resolve(null); }
+    });
+  }
+  async function readCache(uid) {
+    if (!uid) return null;
+    const db = await openIdb(); if (!db) return null;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(uid);
+        req.onsuccess = () => { db.close(); resolve(req.result || null); };
+        req.onerror = () => { db.close(); resolve(null); };
+      } catch (e) { try { db.close(); } catch (_) {} resolve(null); }
+    });
+  }
+  async function saveCache() {
+    const uid = currentUserId();
+    if (!uid || !S.loaded || S.missingTables) return;
+    const db = await openIdb(); if (!db) return;
+    const snap = {
+      uid, savedAt: Date.now(),
+      decks: S.decks, notes: S.notes, cards: S.cards, reviews: S.reviews,
+      hasAlt: S.hasAlt, hasLang: S.hasLang, hasSource: S.hasSource, reviewsMissing: S.reviewsMissing
+    };
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(snap, uid);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); resolve(); };
+      } catch (e) { try { db.close(); } catch (_) {} resolve(); }
+    });
+  }
+  async function clearCache() {
+    const db = await openIdb(); if (!db) return;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).clear();
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); resolve(); };
+      } catch (e) { try { db.close(); } catch (_) {} resolve(); }
+    });
+  }
+  let _hydratePromise = null;
+  function hydrateFromCache() {
+    if (S.loaded) return Promise.resolve(true);
+    if (_hydratePromise) return _hydratePromise;
+    const uid = currentUserId();
+    if (!uid) return Promise.resolve(false);
+    _hydratePromise = readCache(uid).then(snap => {
+      if (!snap || snap.uid !== currentUserId() || S.loaded) return S.loaded;
+      S.decks = snap.decks || [];
+      S.notes = snap.notes || [];
+      S.cards = (snap.cards || []).map(normalizeCard);
+      S.reviews = (snap.reviews || []).map(r => ({ ...r, atMs: r.atMs || Date.parse(r.reviewed_at) || 0 }));
+      S.hasAlt = snap.hasAlt !== undefined ? snap.hasAlt : true;
+      S.hasLang = !!snap.hasLang;
+      S.hasSource = !!snap.hasSource;
+      S.reviewsMissing = !!snap.reviewsMissing;
+      S.loaded = true;
+      S.missingTables = false;
+      if (_currentState === 'cards' && S.view !== 'study' && S.view !== 'drill') render();
+      else if (_currentState === 'initial' && window.renderHome) renderHome();
+      resumeSession();
+      return true;
+    }).catch(() => false).finally(() => { _hydratePromise = null; });
+    return _hydratePromise;
+  }
 
   // ── Слово карточки и его варианты ────────────────────────────────────────────
   // «imprenditore, uomo d'affari» — одно значение с синонимами, а не выражение. Главное слово
@@ -92,6 +208,17 @@ create table if not exists cards (
   created_at timestamptz default now()
 );
 create index if not exists cards_note_idx on cards(note_id);
+-- Одно направление одного слова может существовать только в одном экземпляре.
+-- Если старая версия сайта уже создала копии, сначала запустите cleanup_card_duplicates.sql.
+do $$
+begin
+  if exists (select 1 from cards group by note_id, direction having count(*) > 1 limit 1) then
+    raise warning 'В cards есть дубликаты: уникальный индекс не создан. Сначала запустите cleanup_card_duplicates.sql';
+  else
+    create unique index if not exists cards_note_direction_uidx on cards(note_id, direction);
+  end if;
+end;
+$$;
 create index if not exists notes_deck_idx on notes(deck_id);
 -- История ответов для статистики
 create table if not exists reviews (
@@ -112,40 +239,66 @@ create index if not exists reviews_at_idx on reviews(reviewed_at);
 alter table reviews add column if not exists source text default 'srs';
 alter table reviews add column if not exists applied boolean default false;`;
 
-  async function loadAll() {
-    try {
-      const [decks, notes, cards] = await Promise.all([
-        sb('decks?select=*&order=created_at'),
-        sb('notes?select=*&order=created_at'),
-        sb('cards?select=*')
-      ]);
-      S.decks = decks || []; S.notes = notes || [];
-      S.cards = (cards || []).map(c => ({ ...c, dueMs: Date.parse(c.due) || 0 }));
-      S.loaded = true; S.missingTables = false;
-    } catch (e) {
-      if (isMissingTable(e)) { S.missingTables = true; S.loaded = true; }
-      else { console.error('cards load:', e); showToast('⚠ Не удалось загрузить колоды: ' + e.message); }
-    }
-    // Есть ли колонка синонимов — спрашиваем базу прямо. По первой заметке гадать нельзя: при пустой
-    // колоде гадать не по чему, а в открытой до прогона SQL вкладке ответ устареет и синонимы пропадут
-    if (!S.missingTables) { try { await sb('notes?select=alt&limit=1'); S.hasAlt = true; } catch (e) { S.hasAlt = false; } }
-    // Без колонки языка все колоды итальянские, а выбор языка не показываем: сохранить его было бы негде
-    if (!S.missingTables) { try { await sb('decks?select=lang&limit=1'); S.hasLang = true; } catch (e) { S.hasLang = false; } }
-    // Колоды и слова уже есть — показываем их, не дожидаясь истории ответов: она нужна только
-    // для серии и статистики, а растёт с каждым повторением и грузится дольше всего
-    if (_currentState === 'cards' && S.view !== 'study') render();
-    resumeSession();
-    // История ответов отдельно: её таблица могла появиться позже остальных
-    if (!S.missingTables) {
+  async function loadAll(opts = {}) {
+    if (_loadInflight && !opts.force) return _loadInflight;
+    const background = !!opts.background;
+    const startMut = _localMutSeq;
+    const run = (async () => {
       try {
-        const rv = await sb('reviews?select=*&order=reviewed_at');
-        S.reviews = (rv || []).map(r => ({ ...r, atMs: Date.parse(r.reviewed_at) || 0 }));
-        S.reviewsMissing = false;
-        // Без колонки source тренировку в истории не отличить от повторения — тогда она в базу не пишется
-        try { await sb('reviews?select=source,applied&limit=1'); S.hasSource = true; } catch (e) { S.hasSource = false; }
-      } catch (e) { if (isMissingTable(e)) S.reviewsMissing = true; else console.warn('reviews load:', e); }
-    }
-    await migrateAltOnce();
+        const [decks, notes, cards] = await Promise.all([
+          sbAll('decks?select=*&order=created_at,id'),
+          sbAll('notes?select=*&order=created_at,id'),
+          sbAll('cards?select=*&order=created_at,id')
+        ]);
+        // Если за время фоновой синхронизации пользователь уже ответил на карточку или что-то
+        // изменил локально, не перезаписываем более свежее состояние
+        if (background && _localMutSeq !== startMut) return;
+        S.decks = decks || []; S.notes = notes || [];
+        S.cards = (cards || []).map(normalizeCard);
+        // Слова и карточки раньше записывались двумя независимыми запросами. Если второй
+        // не проходил, слово оставалось без очереди и выглядело как полностью выученная колода.
+        // Восстанавливаем только отсутствующие направления, существующий прогресс не меняем.
+        try {
+          const restored = await ensureCards();
+          if (restored.length) showToast(`✓ Восстановлено ${restored.length} ${pluralRu(restored.length, 'карточку', 'карточки', 'карточек')}`);
+        } catch (e) {
+          console.error('cards repair:', e);
+          showToast('⚠ Не удалось восстановить недостающие карточки: ' + e.message);
+        }
+        S.loaded = true; S.missingTables = false; _syncedOnce = true;
+      } catch (e) {
+        if (isMissingTable(e)) { S.missingTables = true; S.loaded = true; }
+        else if (!background) { console.error('cards load:', e); showToast('⚠ Не удалось загрузить колоды: ' + e.message); }
+        else { console.warn('cards background sync:', e); return; }
+      }
+      if (!S.missingTables) {
+        if (S.notes.length) S.hasAlt = 'alt' in S.notes[0];
+        else { try { await sb('notes?select=alt&limit=1'); S.hasAlt = true; } catch (e) { S.hasAlt = false; } }
+        if (S.decks.length) S.hasLang = 'lang' in S.decks[0];
+        else { try { await sb('decks?select=lang&limit=1'); S.hasLang = true; } catch (e) { S.hasLang = false; } }
+      }
+      if (_currentState === 'cards' && S.view !== 'study' && S.view !== 'drill') render();
+      resumeSession();
+      // История ответов отдельно: её таблица могла появиться позже остальных
+      if (!S.missingTables) {
+        try {
+          const rv = await sbAll('reviews?select=*&order=reviewed_at,id');
+          if (!background || _localMutSeq === startMut) {
+            S.reviews = (rv || []).map(r => ({ ...r, atMs: Date.parse(r.reviewed_at) || 0 }));
+            S.reviewsMissing = false;
+            if (S.reviews.length) S.hasSource = 'source' in S.reviews[0] && 'applied' in S.reviews[0];
+            else { try { await sb('reviews?select=source,applied&limit=1'); S.hasSource = true; } catch (e) { S.hasSource = false; } }
+          }
+        } catch (e) { if (isMissingTable(e)) S.reviewsMissing = true; else console.warn('reviews load:', e); }
+      }
+      await migrateAltOnce();
+      await saveCache();
+      if (_currentState === 'cards' && S.view !== 'study' && S.view !== 'drill') render();
+      if (background && window.refreshHomeDue) refreshHomeDue();
+    })();
+    _loadInflight = run;
+    run.finally(() => { if (_loadInflight === run) _loadInflight = null; });
+    return run;
   }
 
   // Разовый перенос старых карточек: там, где синонимы записаны в само слово через запятую,
@@ -174,6 +327,43 @@ alter table reviews add column if not exists applied boolean default false;`;
   const notesInDeck = id => { const ids = new Set(subtreeIds(id)); return S.notes.filter(n => ids.has(n.deck_id)); };
   const cardsOfNotes = notes => { const ids = new Set(notes.map(n => n.id)); return S.cards.filter(c => ids.has(c.note_id)); };
   const noteById = id => S.notes.find(n => n.id === id);
+  const normalizeCard = c => ({ ...c, dueMs: Date.parse(c.due) || 0 });
+
+  // У каждого слова должно быть ровно по карточке обоих направлений. Проверка идемпотентна:
+  // её можно звать после добавления и при каждой загрузке, не создавая дублей.
+  async function ensureCards(notes = S.notes) {
+    const have = new Set(S.cards.map(c => `${c.note_id}:${c.direction}`));
+    const missing = notes.flatMap(n => ['it', 'ru']
+      .filter(direction => !have.has(`${n.id}:${direction}`))
+      .map(direction => ({ note_id: n.id, direction })));
+    if (!missing.length) return [];
+    let created;
+    try {
+      // Уникальный индекс делает восстановление безопасным даже при одновременной работе вкладок.
+      created = await sb('cards?on_conflict=note_id,direction', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=ignore-duplicates,return=representation' },
+        body: missing
+      });
+    } catch (e) {
+      // До применения SQL-миграции индекса ещё нет: сохраняем совместимость со старой схемой.
+      if (e.code !== '42P10') throw e;
+      created = await sb('cards', { method: 'POST', body: missing });
+    }
+    const cards = (created || []).map(normalizeCard);
+    S.cards.push(...cards);
+    return cards;
+  }
+
+  // Заметки сразу попадают в локальное состояние: если создание карточек временно не удалось,
+  // повторное нажатие «Сохранить» не добавит те же слова ещё раз. Загрузка дозавершит пару.
+  async function insertNotes(rows) {
+    const notes = await sb('notes', { method: 'POST', body: rows });
+    S.notes.push(...notes);
+    let cards = [], error = null;
+    try { cards = await ensureCards(notes); } catch (e) { error = e; }
+    return { notes, cards, error };
+  }
 
   function counts(cards) {
     const now = Date.now(); const c = { new: 0, learn: 0, due: 0 };
@@ -469,17 +659,19 @@ alter table reviews add column if not exists applied boolean default false;`;
       el.innerHTML = `${deckHeader(id, 'learn')}
       <div class="bento"><div class="tile w6 today-tile">${todayHero(id)}</div></div>
       ${drillTiles(id, notes)}
-      <div class="bento-label">Подколоды</div>
+      <div class="bento-label bento-label-row">
+        <span>Подколоды</span>
+        <button class="bento-add-btn" type="button" onclick="Cards.newDeck('${id}')">${svgIcon('plus')} Подколода</button>
+      </div>
       <div class="bento">
         ${kids.map(deckTile).join('')}
-        <button class="tile dashed link" onclick="Cards.newDeck('${id}')">${svgIcon('plus')} Подколода</button>
+        ${kids.length ? '' : `<button class="tile dashed link" onclick="Cards.newDeck('${id}')">${svgIcon('plus')} Подколода</button>`}
       </div>`;
       return;
     }
     el.innerHTML = `
       ${crumbsHtml(id)}
-      <div class="cards-head">
-        <div class="cards-title">${d ? esc(d.name) : 'Le Carte'}</div>
+      <div class="cards-head cards-head-root">
         <div class="cards-head-counts" title="новые · заучиваемые · к повторению"><span class="c-new">${c.new}</span><span class="c-learn">${c.learn}</span><span class="c-due">${c.due}</span></div>
       </div>
       <div class="bento">
@@ -498,10 +690,13 @@ alter table reviews add column if not exists applied boolean default false;`;
         </div>
       </div>
       ${drillTiles(id, notes)}
-      <div class="bento-label">${id ? 'Подколоды' : 'Колоды'}</div>
+      <div class="bento-label bento-label-row">
+        <span>Колоды${kids.length ? ` · ${kids.length}` : ''}</span>
+        <button class="bento-add-btn" type="button" onclick="Cards.newDeck(null)">${svgIcon('plus')} Новая колода</button>
+      </div>
       <div class="bento">
         ${kids.map(deckTile).join('')}
-        <button class="tile dashed link" onclick="Cards.newDeck(${id ? `'${id}'` : 'null'})">${svgIcon('plus')} ${id ? 'Подколода' : 'Новая колода'}</button>
+        ${kids.length ? '' : `<button class="tile dashed link" onclick="Cards.newDeck(null)">${svgIcon('plus')} Новая колода</button>`}
       </div>
       <div class="cards-legend"><span class="c-new">синие</span> новые · <span class="c-learn">красные</span> заучиваемые · <span class="c-due">зелёные</span> к повторению. Плитка открывает колоду, ▶ сразу учит.</div>`;
   }
@@ -586,13 +781,16 @@ alter table reviews add column if not exists applied boolean default false;`;
     const avgMs = rs.length ? rs.reduce((sum, r) => sum + Math.min(r.took_ms || 8000, 60000), 0) / rs.length : 8000;
     const mins = Math.max(1, Math.round(left * avgMs / 60000));
     const go = deckId ? `Cards.study('${deckId}')` : 'Cards.studyAll()';
+    // Когда срочной очереди нет, обычный study сразу показывал бы финиш. Дополнительное
+    // занятие идёт в режиме заучивания: слова доступны сразу, а интервалы SRS не портятся.
+    const extraGo = `Cards.drill('learn',${deckId ? `'${deckId}'` : 'null'})`;
     const title = left ? 'Повторение слов' : notes.length ? 'На сегодня всё' : 'Слов пока нет';
     const sub = left ? `${left} ${pluralRu(left, 'карточка', 'карточки', 'карточек')} · ≈ ${mins} мин`
       : notes.length ? 'Всё повторено — можно пройти ещё раз' : 'Добавьте слова из статьи или списком';
     // Одна иконка — треугольник «играть»: стрелка справа дублировала его и только шумела
     const play = '<svg class="icon play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>';
     const btn = left ? `<button class="today-go" onclick="${go}">${play}Начать повторение</button>`
-      : notes.length ? `<button class="today-go quiet" onclick="${go}">${play}Учить всё равно</button>` : '';
+      : notes.length ? `<button class="today-go quiet" onclick="${extraGo}">${play}Учить всё равно</button>` : '';
     // Новые слова лучше сначала разобрать заучиванием, чем встретить вслепую в повторении
     const newWords = new Set(newCardsToday(deckId).map(c => c.note_id)).size;
     const learnBtn = newWords ? `<button class="today-go alt" onclick="Cards.learnNew(${deckId ? `'${deckId}'` : 'null'})">${svgIcon('plus')}Новые слова<b>${newWords}</b></button>` : '';
@@ -619,6 +817,44 @@ alter table reviews add column if not exists applied boolean default false;`;
     srsReviews(deckId).forEach(r => { const i = Math.floor((r.atMs - t0) / DAY); if (i >= 0 && i < daysN) b[i]++; });
     return b.map((v, i) => { const d = new Date(t0 + i * DAY); return { label: (daysN - 1 - i) % 5 === 0 ? `${d.getDate()}.${d.getMonth() + 1}` : '', value: v,
       tip: `${dayName(d)}: ${v ? `${v} ${pluralRu(v, 'повторение', 'повторения', 'повторений')}` : 'без повторений'}` }; });
+  }
+  const WEEKDAYS_RU = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+  function weekActivity(deckId = null) {
+    const t0 = startOfDay(Date.now()) - 6 * DAY;
+    const b = new Array(7).fill(0);
+    srsReviews(deckId).forEach(r => { const i = Math.floor((r.atMs - t0) / DAY); if (i >= 0 && i < 7) b[i]++; });
+    return b.map((count, i) => {
+      const d = new Date(t0 + i * DAY);
+      return { day: WEEKDAYS_RU[d.getDay()], date: dayName(d), count, today: i === 6 };
+    });
+  }
+  function pickRecall(excludeId = null) {
+    const pool = S.notes.filter(n => inDict(n) && n.word && n.translation);
+    if (!pool.length) return null;
+    const byNote = new Map();
+    S.cards.forEach(c => {
+      const st = byNote.get(c.note_id) || { seen: false, lapses: 0 };
+      if (c.state !== 'new' || c.reps > 0) st.seen = true;
+      st.lapses += c.lapses || 0;
+      byNote.set(c.note_id, st);
+    });
+    // Приоритет словам, которые пользователь уже встречал (выученные или с ошибками);
+    // если таких ещё мало — берём из всех итальянских слов в колодах
+    const seen = pool.filter(n => { const st = byNote.get(n.id); return st && st.seen; });
+    const base = seen.length >= 2 ? seen : pool;
+    const candidates = excludeId && base.length > 1 ? base.filter(n => n.id !== excludeId) : base;
+    const n = candidates[Math.floor(Math.random() * candidates.length)];
+    if (!n) return null;
+    const d = deckById(n.deck_id);
+    return {
+      id: n.id,
+      word: n.word,
+      phonetic: n.phonetic || '',
+      translation: n.translation || '',
+      example: n.example || '',
+      pos: n.pos || '',
+      deck: d ? d.name : ''
+    };
   }
   function intervalItems(deckId) {
     const edges = [1, 3, 7, 14, 30, 90, 180, 365, Infinity], labels = ['1 д', '2–3', '4–7', '8–14', '15–30', '1–3 м', '3–6 м', '6–12 м', '> 1 г'];
@@ -732,7 +968,7 @@ alter table reviews add column if not exists applied boolean default false;`;
   // Ударения снимаем только с латиницы: в кириллице «й» раскладывается на «и» + значок, а это разные буквы
   const stripAccents = s => String(s || '').replace(/[A-Za-zÀ-ÿ]+/g, w => w.normalize('NFD').replace(/[̀-ͯ]/g, ''));
   const normAns = s => stripAccents(String(s || '').toLowerCase().replace(/ё/g, 'е')).replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-  const IT_ARTICLE = /^(il|lo|la|l|i|gli|le|un|uno|una|del|della|di|a|da|in|con|su|per)\s+/;
+  const IT_ARTICLE = /^(il|lo|la|l|i|gli|le|un|uno|una)\s+/;
   // ── Язык колоды ──────────────────────────────────────────────────────────────
   // Перевод всегда русский, а изучаемый язык — свойство колоды; у подколоды без своего языка он от родителя.
   // Итальянский связан со словарём сайта. Другие языки собирает только модель, и в словарь они не ходят
@@ -741,8 +977,8 @@ alter table reviews add column if not exists applied boolean default false;`;
   const LANGS = {
     it: { code: 'IT', name: 'Итальянский', adv: 'по-итальянски', adj: 'итальянское', art: IT_ARTICLE, sample: 'frigorifero&#10;caffettiera&#10;tovagliolo; салфетка&#10;…' },
     en: { code: 'EN', name: 'Английский', adv: 'по-английски', adj: 'английское', art: /^(the|a|an|to)\s+/, sample: 'fridge&#10;teapot&#10;napkin; салфетка&#10;…' },
-    de: { code: 'DE', name: 'Немецкий', adv: 'по-немецки', adj: 'немецкое', art: /^(der|die|das|den|dem|des|ein|eine|einen|einem|einer|zu)\s+/, sample: 'Kühlschrank&#10;Teekanne&#10;Serviette; салфетка&#10;…' },
-    fr: { code: 'FR', name: 'Французский', adv: 'по-французски', adj: 'французское', art: /^(le|la|les|l|un|une|des|du|de|d)\s+/, sample: 'réfrigérateur&#10;théière&#10;serviette; салфетка&#10;…' },
+    de: { code: 'DE', name: 'Немецкий', adv: 'по-немецки', adj: 'немецкое', art: /^(der|die|das|den|dem|des|ein|eine|einen|einem|einer)\s+/, sample: 'Kühlschrank&#10;Teekanne&#10;Serviette; салфетка&#10;…' },
+    fr: { code: 'FR', name: 'Французский', adv: 'по-французски', adj: 'французское', art: /^(le|la|les|l|un|une|des)\s+/, sample: 'réfrigérateur&#10;théière&#10;serviette; салфетка&#10;…' },
     es: { code: 'ES', name: 'Испанский', adv: 'по-испански', adj: 'испанское', art: /^(el|la|los|las|un|una|unos|unas)\s+/, sample: 'nevera&#10;tetera&#10;servilleta; салфетка&#10;…' }
   };
   // Флаги рисуем сами: эмодзи-флагов в Windows нет, вместо них показались бы буквы «IT» и «GB»
@@ -847,38 +1083,51 @@ alter table reviews add column if not exists applied boolean default false;`;
     }
     let t = normAns(typed);
     if (!t) return null;
-    // Артикль перед словом не ошибка: убираем его и из проверки, и из показа
-    if (art && art.test(t)) { t = t.replace(art, ''); typed = typed.trim().replace(/^\S+\s+/, ''); }
+    const article = art || IT_ARTICLE;
+    const withoutArticle = s => normAns(s).replace(article, '');
+    // У l'egitto после нормализации артикль отделён пробелом, а в исходной строке — апострофом.
+    // Убираем его и из показа, чтобы необязательный артикль не считался лишними двумя символами.
+    const stripRawArticle = s => String(s || '').trim().replace(/^[^\s'’ʼ`]+(?:\s+|['’ʼ`])/, '');
+    if (art && art.test(t)) { t = t.replace(art, ''); typed = stripRawArticle(typed); }
     const tBare = t;
     // точное совпадение с любым вариантом — без учёта регистра, знаков препинания, ударений и артикля
-    let best = variants.find(v => { const nv = normAns(v); return nv === t || nv === tBare || nv.replace(art || IT_ARTICLE, '') === tBare; });
-    if (best) return { ok: true, near: false, best, ...charDiff(typed.trim(), best) };
+    let best = variants.find(v => { const nv = normAns(v); return nv === t || nv === tBare || withoutArticle(v) === tBare; });
+    if (best) {
+      // Ответ уже признан верным: различие апострофов или необязательный артикль не должно выглядеть ошибкой.
+      const shown = String(typed || '').trim();
+      return { ok: true, near: false, best, ...charDiff(shown, shown) };
+    }
     // Несколько вариантов подряд («смешной забавный», «смешной, забавный»): разбираем ответ на куски,
     // каждый из которых — один из вариантов перевода (вариант может быть из нескольких слов)
-    const multi = segmentByVariants(t, typed, variants);
+    const multi = segmentByVariants(t, typed, variants, article);
     if (multi) return multi;
     // иначе ближайший вариант по длине общей подпоследовательности; одна опечатка в длинном слове — «почти»
     let bestScore = -1;
-    variants.forEach(v => { const d = charDiff(t, normAns(v)); const score = d.correctOut.filter(x => x.cls === 'ok').length / Math.max(t.length, normAns(v).length); if (score > bestScore) { bestScore = score; best = v; } });
+    variants.forEach(v => { const nv = withoutArticle(v); const d = charDiff(tBare, nv); const score = d.correctOut.filter(x => x.cls === 'ok').length / Math.max(tBare.length, nv.length); if (score > bestScore) { bestScore = score; best = v; } });
     if (!best) return null;
-    const d = charDiff(typed.trim(), best);
-    // Замена буквы даёт «лишняя + пропущенная», то есть 2; «почти» — одна замена или пара пропусков в слове от 4 букв
-    const errors = d.typedOut.filter(x => x.cls !== 'ok').length;
-    const near = normAns(best).length >= 4 && errors <= 2;
+    const shownBest = article.test(normAns(best)) ? stripRawArticle(best) : best;
+    const d = charDiff(String(typed || '').trim(), shownBest);
+    // Считаем опечатки только в самом слове: l'egito — одна опечатка, а не артикль плюс опечатка.
+    const comparison = charDiff(tBare, withoutArticle(best));
+    const errors = comparison.typedOut.filter(x => x.cls !== 'ok').length;
+    const near = withoutArticle(best).length >= 4 && errors <= 2;
     return { ok: false, near, best, ...d };
   }
   // Разбор ответа по словам: dp[i] — лучший разбор первых i слов, где кусок либо совпадает с вариантом
-  // (штраф 0), либо одно лишнее слово (штраф 1). Все слова узнаны — верно; узнан хоть один вариант — «почти».
-  function segmentByVariants(t, typedRaw, variants) {
+  // (штраф 0), либо одно лишнее слово (штраф 1). Артикль необязателен перед каждым вариантом, не только в начале ответа.
+  function segmentByVariants(t, typedRaw, variants, article) {
     const words = t.split(' ');
-    const vars = variants.map(v => ({ v, w: normAns(v).split(' ') })).filter(x => x.w[0]);
+    const vars = variants.map(v => ({ v, w: normAns(v).replace(article, '').split(' ') })).filter(x => x.w[0]);
     const dp = [{ cost: 0, parts: [], matched: 0 }];
     for (let i = 0; i < words.length; i++) {
       if (!dp[i]) continue;
       vars.forEach(({ v, w }) => {
-        if (w.every((x, k) => words[i + k] === x)) {
-          const cand = { cost: dp[i].cost, parts: [...dp[i].parts, { n: w.length, ok: true, v }], matched: dp[i].matched + 1 };
-          if (!dp[i + w.length] || cand.cost < dp[i + w.length].cost) dp[i + w.length] = cand;
+        const direct = w.every((x, k) => words[i + k] === x);
+        const articulated = !direct && article.test(words[i] + ' ') && w.every((x, k) => words[i + k + 1] === x);
+        if (direct || articulated) {
+          const n = w.length + (articulated ? 1 : 0);
+          const cand = { cost: dp[i].cost, parts: [...dp[i].parts, { n, ok: true, v }], matched: dp[i].matched + 1 };
+          if (!dp[i + n] || cand.cost < dp[i + n].cost) dp[i + n] = cand;
         }
       });
       const skip = { cost: dp[i].cost + 1, parts: [...dp[i].parts, { n: 1, ok: false }], matched: dp[i].matched };
@@ -955,7 +1204,7 @@ alter table reviews add column if not exists applied boolean default false;`;
         ${sentence}
         ${n.meaning ? `<div class="study-box"><div class="study-box-label">Значение</div><div class="study-box-text">${linked(n.meaning)}</div></div>` : ''}
         ${(n.tags || []).length ? `<div class="study-tags">${n.tags.map(t => `<span class="tag-chip">#${esc(t)}</span>`).join('')}</div>` : ''}
-        ${dict ? `<button class="study-article" onclick="Cards.openNoteArticle('${esc(n.word || '').replace(/'/g, '&#39;')}')">открыть статью ${svgIcon('external')}</button>` : ''}` : `${sentence}${input}`;
+        ${dict ? `<button class="study-article" data-note-word="${esc(n.word || '')}" onclick="Cards.openNoteArticle(this.dataset.noteWord)">открыть статью ${svgIcon('external')}</button>` : ''}` : `${sentence}${input}`;
     const suggested = chk ? (chk.ok ? 3 : chk.near ? 2 : 1) : 0;
     const buttons = S.revealed ? `
       <div class="study-buttons">
@@ -1109,12 +1358,24 @@ alter table reviews add column if not exists applied boolean default false;`;
     pushView('drill');
     S.deckId = deckId; S.view = 'drill'; S.drill = newDrill('learn', deckId, pool); render();
   }
+  function ensureCardsMode() {
+    if (typeof currentMode !== 'undefined' && currentMode !== 'cards') {
+      currentMode = 'cards';
+      if (typeof applyModeUI === 'function') applyModeUI('cards');
+      if (typeof showState === 'function') showState('cards');
+    }
+  }
   function startDrill(mode, deckId) {
-    const pool = drillPool(deckId);
-    if (!pool.length) { showToast('В колоде пока нет слов'); return; }
-    if (mode !== 'flash' && pool.length < 2) { showToast('Для этого режима нужно хотя бы два слова'); return; }
-    pushView('drill');
-    S.deckId = deckId; S.view = 'drill'; S.drill = newDrill(mode, deckId, pool); render();
+    if (window.Auth && !Auth.require('Войдите, чтобы учить карточки')) return;
+    ensureCardsMode();
+    const go = () => {
+      const pool = drillPool(deckId);
+      if (!pool.length) { showToast('В колоде пока нет слов'); return; }
+      if (mode !== 'flash' && pool.length < 2) { showToast('Для этого режима нужно хотя бы два слова'); return; }
+      pushView('drill');
+      S.deckId = deckId; S.view = 'drill'; S.drill = newDrill(mode, deckId, pool); render();
+    };
+    if (S.loaded) go(); else loadAll().then(go);
   }
 
   // ── Карточки: перевернуть, отметить «знаю» или «ещё учу»; неотмеченные идут на следующий круг
@@ -1534,7 +1795,18 @@ alter table reviews add column if not exists applied boolean default false;`;
       }
       case 'tsubmit': {
         const left = d.qs.length - testAnswered(d);
-        if (left && !confirm(`Без ответа ${left} ${pluralRu(left, 'вопрос', 'вопроса', 'вопросов')}. Завершить тест?`)) return;
+        if (left) {
+          uiConfirm({
+            title: 'Завершить тест?',
+            message: `Без ответа осталось ${left} ${pluralRu(left, 'вопрос', 'вопроса', 'вопросов')}.`,
+            confirmLabel: 'Проверить'
+          }).then(ok => {
+            if (!ok || S.view !== 'drill' || S.drill !== d || d.phase !== 'run') return;
+            testGrade(d); render();
+            const body = document.querySelector('#studyOverlay .study-body'); if (body) body.scrollTop = 0;
+          });
+          return;
+        }
         testGrade(d); render();
         const body = document.querySelector('#studyOverlay .study-body'); if (body) body.scrollTop = 0;
         return;
@@ -1622,26 +1894,27 @@ alter table reviews add column if not exists applied boolean default false;`;
         <div class="browse-row">
           <input type="checkbox" ${S.browseSelected.has(n.id) ? 'checked' : ''} onchange="Cards.selectNote('${n.id}', this.checked)">
           <button class="browse-word" onclick="Cards.editNote('${n.id}')">${highlight(n.word, q)}${(n.alt || []).length ? ` <span class="browse-alt">· ${n.alt.map(a => highlight(a, q)).join(' · ')}</span>` : ''}</button>
-          ${inDict(n) ? `<button class="browse-open" onclick="Cards.openNoteArticle('${esc(n.word).replace(/'/g, '&#39;')}')" title="Открыть статью в словаре">${svgIcon('external')}</button>` : '<span class="browse-open" style="visibility:hidden"></span>'}
+          ${inDict(n) ? `<button class="browse-open" data-note-word="${esc(n.word)}" onclick="Cards.openNoteArticle(this.dataset.noteWord)" title="Открыть статью в словаре">${svgIcon('external')}</button>` : '<span class="browse-open" style="visibility:hidden"></span>'}
           <div class="browse-ru">${highlight(n.translation, q)}</div>
-          <div class="browse-tags">${(n.tags || []).map(t => `<span class="tag-chip" onclick="Cards.setTagFilter('${esc(t)}')">#${esc(t)}</span>`).join('')}</div>
+          <div class="browse-tags">${(n.tags || []).map(t => `<span class="tag-chip" data-tag="${esc(t)}" onclick="Cards.setTagFilter(this.dataset.tag)">#${esc(t)}</span>`).join('')}</div>
           <div class="browse-state" title="состояние карточек: н новая, з заучивается, п повторение">${st}</div>
         </div>`;
     }).join('');
   }
 
   function browseToolbarHtml(filtered, tags) {
-    const all = S.browseSelected.size === filtered.length && filtered.length;
+    const selectedVisible = filtered.filter(n => S.browseSelected.has(n.id)).length;
+    const all = filtered.length > 0 && selectedVisible === filtered.length;
     return `
       <select class="cards-select" onchange="Cards.setTagFilter(this.value)">
         <option value="">все теги</option>${tags.map(t => `<option value="${esc(t)}" ${t === S.tagFilter ? 'selected' : ''}>#${esc(t)}</option>`).join('')}
       </select>
       <button class="cards-btn" onclick="Cards.study('${S.deckId}')">Учить ${S.tagFilter ? '#' + esc(S.tagFilter) : 'колоду'}</button>
       <button class="cards-btn" onclick="Cards.selectAll(${all ? 'false' : 'true'})">${all ? 'Снять выделение' : 'Выделить все'}</button>
-      <button class="cards-btn" onclick="Cards.tagSelected()" ${S.browseSelected.size ? '' : 'disabled'}>Добавить тег</button>
-      <button class="cards-btn" onclick="Cards.untagSelected()" ${S.browseSelected.size ? '' : 'disabled'}>Убрать тег</button>
-      <button class="cards-btn" onclick="Cards.moveSelected()" ${S.browseSelected.size ? '' : 'disabled'}>Переместить</button>
-      <button class="cards-btn danger" onclick="Cards.deleteSelected()" ${S.browseSelected.size ? '' : 'disabled'}>Удалить</button>`;
+      <button class="cards-btn" onclick="Cards.tagSelected()" ${selectedVisible ? '' : 'disabled'}>Добавить тег</button>
+      <button class="cards-btn" onclick="Cards.untagSelected()" ${selectedVisible ? '' : 'disabled'}>Убрать тег</button>
+      <button class="cards-btn" onclick="Cards.moveSelected()" ${selectedVisible ? '' : 'disabled'}>Переместить</button>
+      <button class="cards-btn danger" onclick="Cards.deleteSelected()" ${selectedVisible ? '' : 'disabled'}>Удалить</button>`;
   }
 
   const browseEmptyHtml = () => S.browseQuery
@@ -1673,6 +1946,8 @@ alter table reviews add column if not exists applied boolean default false;`;
     const notes = notesInDeck(S.deckId);
     const tags = [...new Set(notes.flatMap(n => n.tags || []))].sort();
     const filtered = currentNotes();
+    const visibleIds = new Set(filtered.map(n => n.id));
+    [...S.browseSelected].forEach(id => { if (!visibleIds.has(id)) S.browseSelected.delete(id); });
     const list = $('browseList'); if (list) list.innerHTML = browseRowsHtml(filtered) || browseEmptyHtml();
     const cnt = $('browseCount'); if (cnt) cnt.textContent = filtered.length;
     const tb = $('browseToolbar'); if (tb) tb.innerHTML = browseToolbarHtml(filtered, tags);
@@ -1729,11 +2004,13 @@ alter table reviews add column if not exists applied boolean default false;`;
     try { const [d] = await sb('decks', { method: 'POST', body: { name, parent_id: parentId || null, ...(lang ? { lang } : {}) } }); S.decks.push(d); openDeck(d.id); }
     catch (e) { showToast('⚠ ' + e.message); }
   }
-  // Выбор языка: промис вернёт код языка, а при закрытии окна мимо кнопок просто не разрешится
+  // Выбор языка: промис вернёт код языка или null при отмене
   let _langResolve = null;
   function askLang(title, current) {
     const m = cardsModal();
-    m.innerHTML = `<div class="cards-modal-box">
+    if (_langResolve) { const pending = _langResolve; _langResolve = null; pending(null); }
+    m._returnFocus = document.activeElement;
+    m.innerHTML = `<div class="cards-modal-box" role="dialog" aria-modal="true">
         <div class="cards-title small">${esc(title)}</div>
         <div class="lang-flags">${Object.keys(LANGS).map(k => `<button class="lang-flag${k === current ? ' on' : ''}" onclick="Cards.pickLang('${k}')"${k === current ? ' aria-current="true"' : ''}>${flagSvg(k)}${LANGS[k].name}</button>`).join('')}</div>
         <div class="cards-actions"><button class="cards-btn" onclick="Cards.closeModal()">Отмена</button></div>
@@ -1759,7 +2036,13 @@ alter table reviews add column if not exists applied boolean default false;`;
   }
   async function deleteDeck(id) {
     const d = deckById(id); const n = notesInDeck(id).length;
-    if (!confirm(`Удалить колоду «${d.name}»${n ? ` вместе с ${n} словами и подколодами` : ''}?`)) return;
+    const ok = await uiConfirm({
+      title: `Удалить колоду «${d.name}»?`,
+      message: n ? `Вместе с ней удалятся ${n} ${pluralRu(n, 'слово', 'слова', 'слов')} и все подколоды.` : 'Пустая колода будет удалена без возможности восстановления.',
+      confirmLabel: 'Удалить',
+      danger: true
+    });
+    if (!ok) return;
     try {
       await sb(`decks?id=eq.${id}`, { method: 'DELETE' });
       const gone = new Set(subtreeIds(id)); const goneNotes = new Set(S.notes.filter(x => gone.has(x.deck_id)).map(x => x.id));
@@ -1813,8 +2096,10 @@ alter table reviews add column if not exists applied boolean default false;`;
     return k ? `<button class="cards-btn primary" onclick="Cards.relearnMissed()">Доучить ${k} ${pluralRu(k, 'слово', 'слова', 'слов')}</button>` : '';
   }
   function startLearnItems(deckId, cards) {
+    if (window.Auth && !Auth.require('Войдите, чтобы учить карточки')) return;
     const items = cards.map(c => ({ n: noteById(c.note_id), dir: c.direction })).filter(x => x.n && x.n.word && x.n.translation);
     if (!items.length) return;
+    ensureCardsMode();
     const pool = [...new Set(items.map(x => x.n))];
     pushView('drill');
     S.deckId = deckId; S.view = 'drill'; S.drill = newDrill('learn', deckId, pool, { items, source: 'learn' }); render();
@@ -1972,7 +2257,7 @@ alter table reviews add column if not exists applied boolean default false;`;
     }
     if (fd) {
       const m = light = mapFreeDictionary(fd, { light: true });
-      if (m && m.lemma) { d.warn = `форма слова ${m.lemma}, карточка будет на неё`; d.word = m.lemma; return lookupOne({ ...it, word: m.lemma, _redirected: true }).then(x => ({ ...x, warn: d.warn })); }
+      if (m && m.lemma && !it._redirected && m.lemma.toLowerCase() !== lw) { d.warn = `форма слова ${m.lemma}, карточка будет на неё`; d.word = m.lemma; return lookupOne({ ...it, word: m.lemma, _redirected: true }, lang).then(x => ({ ...x, warn: d.warn })); }
       if (m && m.lemmas) d.warn = `форма нескольких слов: ${m.lemmas.map(l => l.lemma).join(', ')}`;
       else if (m) { d.phonetic = d.phonetic || m.phonetic || ''; d.pos = d.pos || m.partOfSpeech || ''; d.glosses = (m.senses || []).map(s => s.gloss).filter(Boolean).slice(0, 3);
         // Пример первого значения годится, только если значение одно или перевод не задан: иначе он может быть про другое
@@ -2054,10 +2339,10 @@ alter table reviews add column if not exists applied boolean default false;`;
   async function saveBuild() {
     const items = S.build.items.filter(i => i.include && i.word); if (!items.length) return;
     try {
-      const notes = await sb('notes', { method: 'POST', body: items.map(i => noteBody({ deck_id: S.deckId, word: i.word, alt: i.alt || [], translation: i.translation || '', phonetic: i.phonetic || '', example: i.example || '', meaning: i.meaning || '', pos: i.pos || '', tags: i.tags || [] })) });
-      const cards = await sb('cards', { method: 'POST', body: notes.flatMap(n => [{ note_id: n.id, direction: 'it' }, { note_id: n.id, direction: 'ru' }]) });
-      S.notes.push(...notes); S.cards.push(...cards.map(c => ({ ...c, dueMs: Date.parse(c.due) || 0 })));
-      showToast(`✓ Добавлено ${notes.length} слов, ${cards.length} карточек`);
+      const { notes, cards, error } = await insertNotes(items.map(i => noteBody({ deck_id: S.deckId, word: i.word, alt: i.alt || [], translation: i.translation || '', phonetic: i.phonetic || '', example: i.example || '', meaning: i.meaning || '', pos: i.pos || '', tags: i.tags || [] })));
+      showToast(error
+        ? `⚠ Слова сохранены, но карточки не созданы: ${error.message}. Обновите страницу для повторной попытки.`
+        : `✓ Добавлено ${notes.length} слов, ${cards.length} карточек`);
       // Возвращаемся к колоде через «Назад», а не подменой вида: запись, которую положил openAdd,
       // иначе остаётся в истории, и первое нажатие «Назад» не делает ничего видимого
       S.build = null;
@@ -2070,10 +2355,11 @@ alter table reviews add column if not exists applied boolean default false;`;
   // иначе кнопка выделяла бы и то, что скрыто фильтром.
   const normFind = s => String(s || '').toLowerCase().replace(/ё/g, 'е')
     .replace(/[A-Za-zÀ-ÿ]+/g, w => w.normalize('NFD').replace(/[̀-ͯ]/g, ''));
-  // Ищем только по слову и переводу: совпадение в примере или значении не видно в строке списка,
-  // и человек не понимает, почему карточка нашлась
+  // Ищем по слову, его синонимам (alt) и переводу: всё это видно и подсвечивается в строке списка
   function noteMatches(n, q) {
-    return normFind(n.word).includes(q) || normFind(n.translation).includes(q);
+    return normFind(n.word).includes(q)
+      || normFind(n.translation).includes(q)
+      || (n.alt || []).some(a => normFind(a).includes(q));
   }
   // Подсветка набранного. normFind не меняет длину строки (ё→е, é→e, регистр),
   // поэтому позиции в приведённой строке годятся для исходной; на всякий случай проверяем.
@@ -2100,11 +2386,13 @@ alter table reviews add column if not exists applied boolean default false;`;
     for (const id of ids) { const n = noteById(id); if (!n) continue; const body = fn(n); if (!body) continue; await sb(`notes?id=eq.${id}`, { method: 'PATCH', body }); Object.assign(n, body); }
   }
   async function tagSelected() {
-    const tag = prompt('Какой тег добавить выделенным?'); if (!tag || !tag.trim()) return; const t = tag.trim().replace(/^#/, '');
+    const tag = await uiPrompt({ title: 'Добавить тег', message: `К выбранным словам (${S.browseSelected.size}).`, label: 'Тег', placeholder: 'например: A2', submitLabel: 'Добавить' });
+    if (!tag || !tag.trim()) return; const t = tag.trim().replace(/^#/, '');
     try { await patchNotes([...S.browseSelected], n => ({ tags: [...new Set([...(n.tags || []), t])] })); render(); } catch (e) { showToast('⚠ ' + e.message); }
   }
   async function untagSelected() {
-    const tag = prompt('Какой тег убрать у выделенных?'); if (!tag || !tag.trim()) return; const t = tag.trim().replace(/^#/, '');
+    const tag = await uiPrompt({ title: 'Убрать тег', message: `У выбранных слов (${S.browseSelected.size}).`, label: 'Тег', placeholder: 'название тега', submitLabel: 'Убрать' });
+    if (!tag || !tag.trim()) return; const t = tag.trim().replace(/^#/, '');
     try { await patchNotes([...S.browseSelected], n => ({ tags: (n.tags || []).filter(x => x !== t) })); render(); } catch (e) { showToast('⚠ ' + e.message); }
   }
   let _moveNoteIds = [], _moveBusy = false;
@@ -2159,7 +2447,14 @@ alter table reviews add column if not exists applied boolean default false;`;
     }
   }
   async function deleteSelected() {
-    const ids = [...S.browseSelected]; if (!ids.length || !confirm(`Удалить ${ids.length} слов вместе с карточками?`)) return;
+    const ids = [...S.browseSelected]; if (!ids.length) return;
+    const ok = await uiConfirm({
+      title: `Удалить ${ids.length} ${pluralRu(ids.length, 'слово', 'слова', 'слов')}?`,
+      message: 'Карточки и их прогресс повторений будут удалены.',
+      confirmLabel: 'Удалить',
+      danger: true
+    });
+    if (!ok) return;
     try {
       await sb(`notes?id=in.(${ids.join(',')})`, { method: 'DELETE' });
       const gone = new Set(ids); S.notes = S.notes.filter(n => !gone.has(n.id)); S.cards = S.cards.filter(c => !gone.has(c.note_id)); S.browseSelected.clear(); render();
@@ -2170,7 +2465,7 @@ alter table reviews add column if not exists applied boolean default false;`;
   function cardsModal() {
     let m = $('cardsModal');
     if (!m) {
-      m = document.createElement('div'); m.id = 'cardsModal'; m.className = 'cards-modal'; m.style.display = 'none';
+      m = document.createElement('div'); m.id = 'cardsModal'; m.className = 'cards-modal'; m.style.display = 'none'; m.style.zIndex = '1010';
       m.addEventListener('click', e => { if (e.target === m) closeModal(); });
       m.addEventListener('keydown', e => {
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(); return; }
@@ -2186,7 +2481,10 @@ alter table reviews add column if not exists applied boolean default false;`;
     }
     return m;
   }
-  const modalOpen = () => { const m = $('cardsModal'); return !!m && m.style.display !== 'none'; };
+  const modalOpen = () => {
+    const m = document.getElementById('cardsModal'), d = document.getElementById('uiDialogModal');
+    return (!!m && m.style.display !== 'none') || (!!d && d.style.display !== 'none');
+  };
   // Правка текущей карточки прямо во время учёбы: окно то же, что в списке слов
   function editCurrent() {
     if (!S.current) return;
@@ -2260,7 +2558,12 @@ alter table reviews add column if not exists applied boolean default false;`;
   // текущего слова. Нужно, когда карточка досталась от старого разбора и описывает не то слово.
   async function rebuildNote(id) {
     const n = noteById(id); if (!n) return;
-    if (!confirm(`Пересобрать «${n.word}»? Перевод, пример, значение и транскрипция будут написаны заново.`)) return;
+    const ok = await uiConfirm({
+      title: `Пересобрать «${n.word}»?`,
+      message: 'Перевод, пример, значение и транскрипция будут собраны заново.',
+      confirmLabel: 'Пересобрать'
+    });
+    if (!ok) return;
     closeModal(); showToast('Пересобираю…');
     try {
       const lang = deckLang(n.deck_id);
@@ -2273,8 +2576,9 @@ alter table reviews add column if not exists applied boolean default false;`;
     } catch (e) { showToast('⚠ ' + e.message); }
   }
   const closeModal = () => {
-    const m = $('cardsModal');
+    const m = document.getElementById('cardsModal');
     if (_deckNameResolve) { const done = _deckNameResolve; _deckNameResolve = null; done(null); }
+    if (_langResolve) { const done = _langResolve; _langResolve = null; done(null); }
     _moveNoteIds = []; _moveBusy = false;
     if (m) {
       m.style.display = 'none';
@@ -2343,10 +2647,10 @@ alter table reviews add column if not exists applied boolean default false;`;
       // тем же путём, что при добавлении списком (кэш → Викисловарь → модель)
       const thin = fresh.filter(n => !n.example || !n.meaning || !n.translation || !n.phonetic);
       if (thin.length) { showToast('Дополняю карточки…'); await enrichNotes(thin); }
-      const notes = await sb('notes', { method: 'POST', body: fresh.map(n => noteBody({ deck_id: deckId, ...n, tags })) });
-      const cards = await sb('cards', { method: 'POST', body: notes.flatMap(n => [{ note_id: n.id, direction: 'it' }, { note_id: n.id, direction: 'ru' }]) });
-      S.notes.push(...notes); S.cards.push(...cards.map(c => ({ ...c, dueMs: Date.parse(c.due) || 0 })));
-      showToast(`✓ ${notes.length} слов → ${deckPath(deckId)}${skipped ? ` (${skipped} уже были)` : ''}`);
+      const { notes, cards, error } = await insertNotes(fresh.map(n => noteBody({ deck_id: deckId, ...n, tags })));
+      showToast(error
+        ? `⚠ Слова сохранены, но карточки не созданы: ${error.message}. Обновите страницу для повторной попытки.`
+        : `✓ ${notes.length} слов → ${deckPath(deckId)}${skipped ? ` (${skipped} уже были)` : ''}`);
       closePicker();
       // Разбор текста показывает «в колоде» по факту, а не по нажатию: пусть перерисуется
       document.dispatchEvent(new CustomEvent('cards:notes-added', { detail: { words: notes.map(n => n.word) } }));
@@ -2406,7 +2710,13 @@ alter table reviews add column if not exists applied boolean default false;`;
     (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject()).then(() => showToast('✓ Ссылка скопирована'), () => { const i = $('shareUrl'); if (i) { i.select(); showToast('Выделено — скопируйте вручную'); } });
   }
   async function revokeShare(id) {
-    if (!confirm('Отозвать ссылку? Те, кто уже скопировал колоду, её сохранят, но новые переходы работать не будут.')) return;
+    const ok = await uiConfirm({
+      title: 'Отозвать ссылку?',
+      message: 'Те, кто уже скопировал колоду, сохранят её у себя, но новые переходы по ссылке работать не будут.',
+      confirmLabel: 'Отозвать',
+      danger: true
+    });
+    if (!ok) return;
     try { await sb(`deck_shares?deck_id=eq.${id}`, { method: 'DELETE' }); showToast('Ссылка отозвана'); const m = document.getElementById('shareModal'); if (m) m.style.display = 'none'; }
     catch (e) { showToast('⚠ ' + e.message); }
   }
@@ -2417,7 +2727,12 @@ alter table reviews add column if not exists applied boolean default false;`;
     try {
       const info = await sb('rpc/shared_deck_info', { method: 'POST', body: { p_token: token } });
       if (!info) { showToast('⚠ Ссылка на колоду недействительна или отозвана'); clear(); return; }
-      if (!confirm(`Добавить колоду «${info.name}» (${info.words} слов) в ваш профиль?`)) { clear(); return; }
+      const ok = await uiConfirm({
+        title: `Добавить колоду «${info.name}»?`,
+        message: `В колоде ${info.words} ${pluralRu(info.words, 'слово', 'слова', 'слов')}. Копия появится в вашем профиле с новыми карточками.`,
+        confirmLabel: 'Добавить к себе'
+      });
+      if (!ok) { clear(); return; }
       await sb('rpc/import_shared_deck', { method: 'POST', body: { p_token: token } });
       clear();
       showToast(`✓ Колода «${info.name}» добавлена`);
@@ -2505,7 +2820,7 @@ alter table reviews add column if not exists applied boolean default false;`;
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!S.revealed) reveal(); else if (e.key === 'Enter') answer(3); }
     // preventDefault: следующая карточка сразу ставит фокус в поле ответа, и без него туда допечатается та же клавиша
     else if (/^[1-4]$/.test(e.key) && S.revealed) { e.preventDefault(); answer(parseInt(e.key)); }
-    else if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); undo(); }
+    else if (e.key === 'z' || e.key === 'Z' || e.key === 'я' || e.key === 'Я') { e.preventDefault(); undo(); }
     else if (e.key === 'e' || e.key === 'E' || e.key === 'у' || e.key === 'У') { e.preventDefault(); editCurrent(); }
     else if (e.key === 'Escape') goBack();
   });
@@ -2530,18 +2845,36 @@ alter table reviews add column if not exists applied boolean default false;`;
   }, true);
 
   // ── Публичный интерфейс ──────────────────────────────────────────────────────
+  // Начинаем гидратацию из IndexedDB сразу при загрузке скрипта, не дожидаясь клика по вкладке
+  hydrateFromCache();
+
   window.Cards = {
     async open() {
       S.view = 'decks'; S.folder = null; S.build = null; S.browseSelected.clear(); closeOverlay();
       if (window.Auth && !Auth.user()) {
         // Колоды личные: без входа показываем приглашение вместо списка
-        const el = root(); if (el) el.innerHTML = `<div class="cards-head"><div class="cards-title">Le Carte</div></div>
-          <div class="cards-empty">Колоды и карточки хранятся в вашем аккаунте.<br><br><button class="cards-btn primary" onclick="Auth.require('Войдите, чтобы открыть колоды')">Войти или создать аккаунт</button></div>`;
+        const el = root(); if (el) el.innerHTML = `<div class="cards-empty">Колоды и карточки хранятся в вашем аккаунте.<br><br><button class="cards-btn primary" onclick="Auth.require('Войдите, чтобы открыть колоды')">Войти или создать аккаунт</button></div>`;
         return;
       }
-      render(); if (!S.loaded) { await loadAll(); render(); }
+      if (!S.loaded) await hydrateFromCache();
+      render();
+      if (!S.loaded) { await loadAll(); render(); }
+      else if (!_syncedOnce) { loadAll({ background: true }); }
     },
-    async reload() { S.loaded = false; if (_currentState === 'cards') render(); await loadAll(); if (_currentState === 'cards') render(); },
+    async reload() { S.loaded = false; _syncedOnce = false; if (_currentState === 'cards') render(); await loadAll({ force: true }); if (_currentState === 'cards') render(); },
+    reset() {
+      if (S.drill && S.drill.timer && typeof clearInterval === 'function') clearInterval(S.drill.timer);
+      if (typeof clearTimeout === 'function') clearTimeout(_cacheSaveTimer);
+      S.decks = []; S.notes = []; S.cards = []; S.reviews = [];
+      S.view = 'decks'; S.deckId = null; S.tagFilter = ''; S.folder = null;
+      S.queue = []; S.current = null; S.revealed = false; S.undo = null; S.check = null;
+      S.loaded = false; S.missingTables = false; S.build = null; S.browseSelected.clear(); S.browseQuery = '';
+      S.drill = null; S.session = null; S.statsDeckId = null;
+      _syncedOnce = false; _loadInflight = null;
+      resumeDone = false; dropResume(); clearCache();
+      closeOverlay(); closeModal(); closePicker();
+      const sm = document.getElementById('shareModal'); if (sm) sm.style.display = 'none';
+    },
     copySql() { const t = window.DIZ_SETUP_SQL || SETUP_SQL; (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => showToast('✓ SQL скопирован'), () => { const el = $('cardsSql'); const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); showToast('Выделено — скопируйте вручную'); }); },
     openDeck,
     newDeck, renameDeck, deleteDeck, setDeckLang,
@@ -2556,16 +2889,23 @@ alter table reviews add column if not exists applied boolean default false;`;
     // Сводка для плиток главной: к повторению и новых (в пределах дневного лимита), серия, слова
     async homeSummary() {
       if (!(window.Auth && Auth.user())) return null;
+      if (!S.loaded) await hydrateFromCache();
       if (!S.loaded) await loadAll();
+      else if (!_syncedOnce) loadAll({ background: true });
       if (S.missingTables) return null;
       const c = counts(S.cards), t = todayStats(null);
-      return { learn: c.learn, due: c.due, newToday: freshCards(S.cards).length, streak: t.streak, todayCount: t.count, notes: S.notes.length, learnedPct: learnedPct(S.cards) };
+      return { learn: c.learn, due: c.due, newToday: freshCards(S.cards).length, streak: t.streak, todayCount: t.count, notes: S.notes.length, learnedPct: learnedPct(S.cards), week7: weekActivity(null) };
     },
+    pickRecall,
+    weekActivity,
     todayHero: () => S.loaded && !S.missingTables ? todayHero(null) : '',
     reveal, answer, undo,
     drill: startDrill, drillDo, drillHard, deckTab, deckMenu,
     relearnMissed() { startLearnItems(S.deckId, missedCards(S.session)); },
-    learnNew(id) { startLearnItems(id || null, newCardsToday(id || null)); },
+    learnNew(id) {
+      if (window.Auth && !Auth.require('Войдите, чтобы учить карточки')) return;
+      (S.loaded ? Promise.resolve() : loadAll()).then(() => startLearnItems(id || null, newCardsToday(id || null)));
+    },
     openAdd(id) { pushView('add'); S.deckId = id; S.view = 'add'; S.build = null; render(); },
     buildFromText, importFile, saveBuild,
     toggleItem(i, v) { S.build.items[i].include = v; render(); },

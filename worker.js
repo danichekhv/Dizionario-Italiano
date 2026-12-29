@@ -35,17 +35,21 @@ function json(data, status = 200) {
 }
 
 function extractJson(text) {
-  const objStart = text.indexOf('{');
-  const arrStart = text.indexOf('[');
+  const s = String(text || '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, '');
+  const objStart = s.indexOf('{'), arrStart = s.indexOf('[');
+  const candidates = [];
   if (arrStart !== -1 && (objStart === -1 || arrStart < objStart)) {
-    const arrEnd = text.lastIndexOf(']');
-    if (arrEnd !== -1) return JSON.parse(text.slice(arrStart, arrEnd + 1));
+    const arrEnd = s.lastIndexOf(']');
+    if (arrEnd > arrStart) candidates.push(s.slice(arrStart, arrEnd + 1));
+    if (objStart !== -1) { const objEnd = s.lastIndexOf('}'); if (objEnd > objStart) candidates.push(s.slice(objStart, objEnd + 1)); }
+  } else {
+    if (objStart !== -1) { const objEnd = s.lastIndexOf('}'); if (objEnd > objStart) candidates.push(s.slice(objStart, objEnd + 1)); }
+    if (arrStart !== -1) { const arrEnd = s.lastIndexOf(']'); if (arrEnd > arrStart) candidates.push(s.slice(arrStart, arrEnd + 1)); }
   }
-  if (objStart !== -1) {
-    const objEnd = text.lastIndexOf('}');
-    if (objEnd !== -1) return JSON.parse(text.slice(objStart, objEnd + 1));
+  for (const cand of candidates) {
+    try { return JSON.parse(cand); } catch (e) {}
   }
-  throw new Error('No JSON found in: ' + text.slice(0, 200));
+  throw new Error('No JSON found in: ' + s.slice(0, 200));
 }
 
 // Тот же список, что ADMIN_EMAILS в auth.js — владелец гоняет QA-батчи (золотой набор, пересборка,
@@ -58,37 +62,50 @@ const ADMIN_EMAILS = ['danichek.hv@gmail.com'];
 // Токен, уже подтверждённый Supabase, помним несколько минут: пакетная проверка словаря шлёт
 // сотни запросов подряд, и сверка каждого с /auth/v1/user упиралась в лимиты Supabase
 const TOKEN_CACHE = new Map();
+function jwtExpMs(token) {
+  try {
+    const part = String(token || '').split('.')[1];
+    if (!part) return 0;
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(b64));
+    return typeof payload.exp === 'number' ? payload.exp * 1000 : 0;
+  } catch (e) { return 0; }
+}
 async function requireUser(request) {
   const ip = request.headers.get('cf-connecting-ip') || '0.0.0.0';
   const auth = request.headers.get('Authorization') || '';
   const token = auth.replace(/^Bearer\s+/i, '').trim();
   if (!token || token === SB_KEY) return { token: null, isAdmin: false, ip };
+  const bad = { token: null, isAdmin: false, ip, rejected: true };
+  const expMs = jwtExpMs(token);
+  if (expMs && expMs <= Date.now()) { TOKEN_CACHE.delete(token); return bad; }
   const hit = TOKEN_CACHE.get(token);
   if (hit && hit.until > Date.now()) return { token, isAdmin: hit.isAdmin, ip };
   // Токен прислан, но не принят: это вошедший с протухшей сессией, а не аноним
-  const bad = { token: null, isAdmin: false, ip, rejected: true };
   const res = await fetch(`${SB_URL}/auth/v1/user`, { headers: { apikey: SB_KEY, Authorization: `Bearer ${token}` } }).catch(() => null);
   if (!res || !res.ok) return bad;
   const user = await res.json().catch(() => null);
   if (!user || !user.id) return bad;
   const isAdmin = ADMIN_EMAILS.includes(String(user.email || '').toLowerCase());
   if (TOKEN_CACHE.size > 500) TOKEN_CACHE.clear();
-  TOKEN_CACHE.set(token, { isAdmin, until: Date.now() + 5 * 60 * 1000 });
+  const maxUntil = Date.now() + 5 * 60 * 1000;
+  TOKEN_CACHE.set(token, { isAdmin, until: expMs ? Math.min(maxUntil, expMs - 5000) : maxUntil });
   return { token, isAdmin, ip };
 }
 
 // Атомарный инкремент в Supabase (RPC llm_usage_bump, security definer) — под тем же токеном
 // пользователя, что и все остальные запросы к базе, RLS применяется как обычно.
 async function withinQuota(auth, bucket) {
-  if (auth.isAdmin) return true;
+  if (auth.isAdmin) return 'ok';
   const res = await fetch(`${SB_URL}/rest/v1/rpc/llm_usage_bump`, {
     method: 'POST', headers: { apikey: SB_KEY, Authorization: `Bearer ${auth.token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ p_bucket: bucket })
   });
-  if (!res.ok) return true; // счётчик недоступен — не блокируем генерацию из-за сбоя учёта
+  if (res.status === 401) { TOKEN_CACHE.delete(auth.token); return 'expired'; }
+  if (!res.ok) return 'ok'; // счётчик недоступен — не блокируем генерацию из-за сбоя учёта
   const n = await res.json().catch(() => 0);
   const limit = bucket === 'preview' ? PREVIEW_LIMIT : DAILY_LIMIT;
-  return typeof n === 'number' ? n <= limit : true;
+  return (typeof n === 'number' && n > limit) ? 'limit' : 'ok';
 }
 // Для анонима своя RPC (llm_usage_bump_anon) — auth.uid() у него нет, ключ — IP. Зовём тем же
 // анон-ключом, что и остальные анонимные чтения; RLS на anon_usage открыта для роли anon.
@@ -108,7 +125,7 @@ async function withinAnonQuota(ip) {
 // thinkingLevel:minimal ускоряет и удешевляет ответ; часть ключей/регионов его не принимает —
 // как и в app.js, при такой ошибке один раз отключаем параметр и повторяем запрос.
 let geminiThinkingOn = true;
-const isThinkingParamError = msg => /thinking/i.test(msg || '');
+const isThinkingParamError = msg => /thinking(?:Config|Level|Budget)?\b.*(?:not supported|unknown|invalid|unrecognized|not allowed)|unknown name.*thinking/i.test(msg || '');
 function geminiBody(prompt) {
   const generationConfig = { temperature: 0.2, responseMimeType: 'application/json' };
   if (geminiThinkingOn) generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
@@ -178,17 +195,27 @@ async function writerJson(env, prompt, effort) {
 // Куски текста из потока Claude: размышления пропускаем, отказ и сбой становятся исключением
 async function* claudeText(body) {
   const dec = new TextDecoder(); let buf = '';
+  const parseLine = line => {
+    line = line.trim();
+    if (!line.startsWith('data:')) return null; // строки «event:» и разделители
+    const ev = JSON.parse(line.slice(5));
+    if (ev.type === 'error') throw new Error(ev.error?.message || 'Claude: сбой потока');
+    if (ev.type === 'message_delta') assertClaudeStop(ev.delta?.stop_reason);
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') return ev.delta.text;
+    return null;
+  };
   for await (const chunk of body) {
     buf += dec.decode(chunk, { stream: true });
     let nl;
     while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (!line.startsWith('data:')) continue; // строки «event:» и разделители
-      const ev = JSON.parse(line.slice(5));
-      if (ev.type === 'error') throw new Error(ev.error?.message || 'Claude: сбой потока');
-      if (ev.type === 'message_delta') assertClaudeStop(ev.delta?.stop_reason);
-      if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') yield ev.delta.text;
+      const text = parseLine(buf.slice(0, nl)); buf = buf.slice(nl + 1);
+      if (text) yield text;
     }
+  }
+  buf += dec.decode();
+  if (buf.trim()) {
+    const text = parseLine(buf);
+    if (text) yield text;
   }
 }
 // Отдаём поток в SSE того вида, что отдаёт Gemini: клиент (streamArticleHybrid в app.js) читает именно его.
@@ -297,18 +324,20 @@ async function handleApi(request, env) {
   if (route.access === 'user' && !auth.token) return json({ error: 'Нужно войти в аккаунт' }, 401);
   // route.access === 'open': анониму (isAnon) дальше идти можно, но под потолком по IP ниже
 
+  let body;
+  try { body = await request.json(); } catch (e) { return json({ error: 'bad json' }, 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'bad json' }, 400);
+
   if (route.bucket) {
-    const ok = isAnon ? await withinAnonQuota(auth.ip) : await withinQuota(auth, route.bucket);
-    if (!ok) {
+    const status = isAnon ? ((await withinAnonQuota(auth.ip)) ? 'ok' : 'limit') : await withinQuota(auth, route.bucket);
+    if (status === 'expired') return json({ error: 'Сессия истекла — обновите страницу', expired: true }, 401);
+    if (status !== 'ok') {
       const msg = isAnon
         ? 'Слишком много запросов без регистрации — зарегистрируйтесь, это займёт меньше минуты'
         : `Дневной лимит (${route.bucket === 'preview' ? PREVIEW_LIMIT : DAILY_LIMIT}) исчерпан, попробуйте завтра`;
       return json({ error: msg }, 429);
     }
   }
-
-  let body;
-  try { body = await request.json(); } catch (e) { return json({ error: 'bad json' }, 400); }
 
   try {
     if (url.pathname === '/api/article/hybrid') {

@@ -278,7 +278,7 @@
       <button class="tile link gram-tile" onclick="Grammatica.openSection('${sec.id}')">
         <div class="tile-head"><div class="tile-icon">${svgIcon(SECTION_ICON[sec.id] || 'type')}</div><span class="tile-count">${ready} / ${n}</span></div>
         <div class="tile-title"><i>${esc(sec.it)}</i></div>
-        <div class="tile-sub">${esc(sec.ru)} · ${n} ${pluralRu(n, 'тема', 'темы', 'тем')}</div>
+        <div class="tile-sub">${esc(sec.ru)} · ${n}&nbsp;${pluralRu(n, 'тема', 'темы', 'тем')}</div>
         <div class="tile-bar"><i style="width:${Math.round(ready / n * 100)}%"></i></div>
       </button>`;
   }
