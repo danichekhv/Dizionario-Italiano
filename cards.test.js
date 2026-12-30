@@ -309,3 +309,57 @@ test('decksForWord finds decks by main word or alt synonym, ignoring apostrophe 
 
   assert.equal(Cards.decksForWord('assente').length, 0);
 });
+
+test('newDeck with pickLang creates a deck instead of cancelling on closeModal', async () => {
+  const postedDecks = [];
+  const elements = {
+    cardsModal: { id: 'cardsModal', style: { display: 'none' }, innerHTML: '', addEventListener() {}, querySelectorAll: () => [] },
+    deckNameInput: { value: 'Новая колода', focus() {}, select() {}, setAttribute() {}, removeAttribute() {} },
+    deckNameError: { hidden: true }
+  };
+  const ctx = {
+    console,
+    SB_URL: 'https://example.supabase.co',
+    SB_H: {},
+    _currentState: 'cards',
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    $: id => elements[id] || null,
+    document: {
+      addEventListener: () => {},
+      getElementById: id => elements[id] || null,
+      querySelectorAll: () => [],
+      createElement: () => ({ id: '', className: '', style: {}, addEventListener() {} }),
+      body: { appendChild() {}, classList: { remove() {}, toggle() {} } }
+    },
+    Auth: { user: () => ({ id: 'u1' }), ensureFresh: async () => {} },
+    cleanQuery: value => String(value || '').trim(),
+    escapeHtml: value => String(value || ''),
+    showToast: () => {},
+    svgIcon: () => '',
+    pushHistory: () => {},
+    fetch: async (url, opts = {}) => {
+      const path = url.split('/rest/v1/')[1];
+      const method = opts.method || 'GET';
+      if (method === 'POST' && path === 'decks') {
+        const body = JSON.parse(opts.body);
+        postedDecks.push(body);
+        return response([{ id: 'deck-new', ...body }]);
+      }
+      return response([]);
+    }
+  };
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  vm.runInNewContext(source, ctx, { filename: 'cards.js' });
+  ctx.Cards._state.hasLang = true;
+
+  const job = ctx.Cards.newDeck(null);
+  ctx.Cards.submitDeckName();
+  await Promise.resolve();
+  ctx.Cards.pickLang('it');
+  await job;
+
+  assert.equal(postedDecks.length, 1);
+  assert.equal(postedDecks[0].name, 'Новая колода');
+  assert.equal(postedDecks[0].lang, 'it');
+});

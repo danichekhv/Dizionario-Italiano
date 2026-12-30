@@ -27,10 +27,15 @@
   }
   async function sbRaw(path, opts = {}) {
     const method = opts.method || 'GET';
+    if (window.Auth && Auth.user && Auth.user() && Auth.ensureFresh) await Auth.ensureFresh();
     const headers = { ...SB_H, ...(opts.headers || {}) };
     if ((method === 'POST' || method === 'PATCH') && !headers['Prefer']) headers['Prefer'] = 'return=representation';
     if (method !== 'GET') markDirty();
     const res = await fetch(`${SB_URL}/rest/v1/${path}`, { method, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    if (res.status === 401 && !opts._retried && window.Auth && Auth.user && Auth.user() && Auth.forceRefresh) {
+      await Auth.forceRefresh();
+      return sbRaw(path, { ...opts, _retried: true });
+    }
     const text = await res.text();
     let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
     if (!res.ok) {
@@ -349,7 +354,7 @@ alter table reviews add column if not exists applied boolean default false;`;
       });
     } catch (e) {
       // До применения SQL-миграции индекса ещё нет: сохраняем совместимость со старой схемой.
-      if (e.code !== '42P10') throw e;
+      if (e.code !== '42P10' && !/unique|constraint|on_conflict/i.test(e.message || '')) throw e;
       created = await sb('cards', { method: 'POST', body: missing });
     }
     const cards = (created || []).map(normalizeCard);
@@ -2939,7 +2944,7 @@ alter table reviews add column if not exists applied boolean default false;`;
     copySql() { const t = window.DIZ_SETUP_SQL || SETUP_SQL; (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => showToast('✓ SQL скопирован'), () => { const el = $('cardsSql'); const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); showToast('Выделено — скопируйте вручную'); }); },
     openDeck,
     newDeck, renameDeck, deleteDeck, setDeckLang,
-    pickLang(k) { closeModal(); const done = _langResolve; _langResolve = null; if (done) done(k); },
+    pickLang(k) { const done = _langResolve; _langResolve = null; closeModal(); if (done) done(k); },
     setNewPerDay(v) { try { localStorage.setItem(NEW_PER_DAY_KEY, String(Math.max(0, parseInt(v) || 0))); } catch (e) {} render(); },
     study(id) { study(id, S.view === 'browse' ? S.tagFilter : ''); },
     // Все колоды разом: deckId = null, notesInDeck(null) обходит дерево от корня
