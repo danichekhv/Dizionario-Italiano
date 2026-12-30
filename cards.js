@@ -144,6 +144,7 @@
       S.missingTables = false;
       if (_currentState === 'cards' && S.view !== 'study' && S.view !== 'drill') render();
       else if (_currentState === 'initial' && window.renderHome) renderHome();
+      else if (_currentState === 'result' && window.updateDictDeckIndicator) updateDictDeckIndicator(currentDictWord);
       resumeSession();
       return true;
     }).catch(() => false).finally(() => { _hydratePromise = null; });
@@ -278,6 +279,7 @@ alter table reviews add column if not exists applied boolean default false;`;
         else { try { await sb('decks?select=lang&limit=1'); S.hasLang = true; } catch (e) { S.hasLang = false; } }
       }
       if (_currentState === 'cards' && S.view !== 'study' && S.view !== 'drill') render();
+      else if (_currentState === 'result' && window.updateDictDeckIndicator) updateDictDeckIndicator(currentDictWord);
       resumeSession();
       // История ответов отдельно: её таблица могла появиться позже остальных
       if (!S.missingTables) {
@@ -539,15 +541,24 @@ alter table reviews add column if not exists applied boolean default false;`;
       ...chain.map((x, i) => i === chain.length - 1 ? `<span class="cur">${esc(x.name)}</span>` : `<button onclick="Cards.openDeck('${x.id}')">${esc(x.name)}</button>`)];
     return `<div class="crumbs">${parts.join('<span class="sep">›</span>')}</div>`;
   }
+  function deckStatusHtml(cards, notesCount) {
+    if (!notesCount) return '<span class="deck-status is-empty">Пустая колода</span>';
+    const c = counts(cards), repeat = c.learn + c.due, fresh = freshCards(cards).length;
+    if (repeat > 0) {
+      return `<span class="deck-status is-due">${repeat} к повторению</span>${fresh ? `<span class="deck-status-sep">·</span><span class="deck-status is-fresh">${fresh} новых</span>` : ''}`;
+    }
+    if (fresh > 0) return `<span class="deck-status is-fresh">${fresh} новых</span>`;
+    return '<span class="deck-status is-done">Всё повторено</span>';
+  }
   function deckTile(d) {
-    const kids = childrenOf(d.id).length, notes = notesInDeck(d.id), cards = cardsOfNotes(notes), c = counts(cards), pct = learnedPct(cards);
+    const kids = childrenOf(d.id).length, notes = notesInDeck(d.id), cards = cardsOfNotes(notes), pct = learnedPct(cards);
     return `
       <div class="tile link deck-tile" role="button" tabindex="0" onclick="Cards.openDeck('${d.id}')" onkeydown="if(event.key==='Enter')Cards.openDeck('${d.id}')">
         <div class="tile-head"><div class="tile-icon">${svgIcon(kids ? 'folder' : 'deck')}</div>
           <button class="deck-play" onclick="event.stopPropagation();Cards.study('${d.id}')" title="Учить">${svgIcon('play')}</button></div>
         <div class="tile-title">${esc(d.name)}</div>
         <div class="tile-sub">${deckLang(d.id) === 'it' ? '' : `${LANGS[deckLang(d.id)].name} · `}${notes.length} ${pluralRu(notes.length, 'слово', 'слова', 'слов')}${kids ? ` · ${kids} ${pluralRu(kids, 'подколода', 'подколоды', 'подколод')}` : ''}</div>
-        <div class="tile-foot deck-counts" title="новые · заучиваемые · к повторению"><span class="c-new">${c.new}</span><span class="c-learn">${c.learn}</span><span class="c-due">${c.due}</span></div>
+        <div class="tile-foot deck-status-row">${deckStatusHtml(cards, notes.length)}</div>
         <div class="tile-bar" title="выучено ${pct}%"><i style="width:${pct}%"></i></div>
       </div>`;
   }
@@ -556,12 +567,11 @@ alter table reviews add column if not exists applied boolean default false;`;
   // и статистика — соседние вкладки, а переименовать, поделиться и удалить — в меню.
   // Вкладки переключаются без записи в историю: «Назад» из любой ведёт к родительской колоде.
   function deckHeader(id, tab) {
-    const d = deckById(id), c = counts(cardsOfNotes(notesInDeck(id))), n = notesInDeck(id).length;
+    const d = deckById(id), n = notesInDeck(id).length;
     const tabBtn = (key, label) => `<button class="deck-tab${tab === key ? ' on' : ''}" onclick="Cards.deckTab('${key}')">${label}</button>`;
     return `${crumbsHtml(id)}
       <div class="cards-head deck-head">
         <div class="cards-title">${esc(d.name)}</div>
-        <div class="cards-head-counts" title="новые · заучиваемые · к повторению"><span class="c-new">${c.new}</span><span class="c-learn">${c.learn}</span><span class="c-due">${c.due}</span></div>
         <div class="deck-menu-wrap">
           <button class="deck-more" onclick="event.stopPropagation();Cards.deckMenu()" title="Действия с колодой" aria-label="Действия с колодой">${svgIcon('more')}</button>
           <div class="deck-menu" id="deckMenu">
@@ -671,9 +681,6 @@ alter table reviews add column if not exists applied boolean default false;`;
     }
     el.innerHTML = `
       ${crumbsHtml(id)}
-      <div class="cards-head cards-head-root">
-        <div class="cards-head-counts" title="новые · заучиваемые · к повторению"><span class="c-new">${c.new}</span><span class="c-learn">${c.learn}</span><span class="c-due">${c.due}</span></div>
-      </div>
       <div class="bento">
         <div class="tile w4 h2 today-tile">${todayHero(id, id ? '' : `<div class="tile-setting" title="Сколько новых слов добавлять в повторение каждый день"><button class="step" onclick="Cards.setNewPerDay(${Math.max(0, newPerDay() - 5)})" ${newPerDay() ? '' : 'disabled'} aria-label="Меньше">−</button><span><b>${newPerDay()}</b> новых в день</span><button class="step" onclick="Cards.setNewPerDay(${Math.min(500, newPerDay() + 5)})" aria-label="Больше">+</button></div>`)}</div>
         <button class="tile link" onclick="Cards.stats(${id ? `'${id}'` : 'null'})" title="Календарь, прогноз повторений, ответы">
@@ -697,8 +704,7 @@ alter table reviews add column if not exists applied boolean default false;`;
       <div class="bento">
         ${kids.map(deckTile).join('')}
         ${kids.length ? '' : `<button class="tile dashed link" onclick="Cards.newDeck(null)">${svgIcon('plus')} Новая колода</button>`}
-      </div>
-      <div class="cards-legend"><span class="c-new">синие</span> новые · <span class="c-learn">красные</span> заучиваемые · <span class="c-due">зелёные</span> к повторению. Плитка открывает колоду, ▶ сразу учит.</div>`;
+      </div>`;
   }
 
   // ── Статистика ───────────────────────────────────────────────────────────────
@@ -2600,7 +2606,7 @@ alter table reviews add column if not exists applied boolean default false;`;
       meaning: m0.definition || e.definition || ''
     };
   }
-  let _pendingNotes = null;
+  let _pendingNotes = null, _pickQuery = '', _pickExpanded = new Set();
   async function addEntries(entries) {
     if (window.Auth && !Auth.require('Войдите, чтобы добавлять слова в колоды')) return;
     const notes = (entries || []).map(entryToNote).filter(n => n.word);
@@ -2608,33 +2614,88 @@ alter table reviews add column if not exists applied boolean default false;`;
     if (!S.loaded) await loadAll();
     if (S.missingTables) { showToast('⚠ Сначала создайте таблицы карточек: откройте раздел Le Carte'); return; }
     _pendingNotes = notes;
+    _pickQuery = '';
+    _pickExpanded = new Set();
     renderPicker();
   }
   function picker() {
     let m = document.getElementById('deckPickerModal');
-    if (!m) { m = document.createElement('div'); m.id = 'deckPickerModal'; m.className = 'cards-modal'; m.addEventListener('click', e => { if (e.target === m) closePicker(); }); document.body.appendChild(m); }
+    if (!m) {
+      m = document.createElement('div'); m.id = 'deckPickerModal'; m.className = 'cards-modal';
+      m.addEventListener('click', e => { if (e.target === m) closePicker(); });
+      m.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); closePicker(); } });
+      document.body.appendChild(m);
+    }
     return m;
+  }
+  function pickDeckRows(query = '') {
+    const q = normFind(query).trim();
+    const itKids = pid => childrenOf(pid).filter(d => deckLang(d.id) === 'it');
+    const singleWord = _pendingNotes && _pendingNotes.length === 1
+      ? String(_pendingNotes[0].word || '').trim().toLowerCase().replace(/’/g, "'") : '';
+    const hasWordDirect = did => singleWord && S.notes.some(n => n.deck_id === did && wordVariants(n).some(v => v.toLowerCase().replace(/’/g, "'") === singleWord));
+    const memo = new Map();
+    const matchesSubtree = d => {
+      if (!q) return true;
+      if (memo.has(d.id)) return memo.get(d.id);
+      const self = normFind(d.name).includes(q) || normFind(deckPath(d.id)).includes(q);
+      const kids = itKids(d.id).some(matchesSubtree);
+      const ok = self || kids;
+      memo.set(d.id, ok);
+      return ok;
+    };
+    const rows = [];
+    const walk = (pid, depth) => itKids(pid).forEach(d => {
+      if (!matchesSubtree(d)) return;
+      const kids = itKids(d.id);
+      const hasKids = kids.length > 0;
+      const open = hasKids && (q ? kids.some(matchesSubtree) : _pickExpanded.has(d.id));
+      const already = hasWordDirect(d.id);
+      const toggle = hasKids
+        ? `<button type="button" class="deck-pick-toggle${open ? ' open' : ''}" onclick="Cards.togglePickExpand('${d.id}')" title="${open ? 'Свернуть подколоды' : 'Показать подколоды'}" aria-label="Подколоды" aria-expanded="${open}">${svgIcon('chevron-right')}</button>`
+        : `<span class="deck-pick-spacer" aria-hidden="true"></span>`;
+      rows.push(`<div class="deck-pick-row" style="--depth:${depth}">
+        ${toggle}
+        <button type="button" class="deck-pick" onclick="Cards.pickDeck('${d.id}')">
+          <span class="deck-pick-name">${highlight(d.name, q)}</span>
+          <span class="deck-pick-meta">${already ? '<em class="deck-pick-has">✓ уже есть</em>' : ''}${notesInDeck(d.id).length}</span>
+        </button>
+      </div>`);
+      if (open) walk(d.id, depth + 1);
+    });
+    walk(null, 0);
+    return rows.join('') || `<div class="cards-empty deck-move-empty">${q ? 'Ничего не найдено' : 'Колод пока нет'}</div>`;
   }
   function renderPicker() {
     const m = picker(); const words = _pendingNotes.map(n => n.word);
-    const rows = [];
-    // Сюда приходят слова из словаря, а он итальянский: колоды на других языках им не подходят
-    const walk = (pid, depth) => childrenOf(pid).forEach(d => { if (deckLang(d.id) === 'it') rows.push(`<button class="deck-pick" style="--depth:${depth}" onclick="Cards.pickDeck('${d.id}')">${esc(d.name)}<span>${notesInDeck(d.id).length}</span></button>`); walk(d.id, depth + 1); });
-    walk(null, 0);
     m.innerHTML = `
       <div class="cards-modal-box">
         <div class="cards-title small">В какую колоду?</div>
         <div class="cards-p">${words.length === 1 ? esc(words[0]) : `${words.length} слов: ${esc(words.slice(0, 6).join(', '))}${words.length > 6 ? '…' : ''}`}</div>
-        <input class="cards-input" id="deckPickTags" placeholder="теги через запятую (необязательно)" autocomplete="off">
-        <div class="deck-pick-list">${rows.join('') || '<div class="cards-empty">Колод пока нет</div>'}</div>
+        <input class="cards-input deck-pick-search" id="deckPickSearch" value="${esc(_pickQuery)}" placeholder="Найти колоду…" oninput="Cards.filterPickDecks(this.value)" autocomplete="off">
+        <div class="deck-pick-list" id="deckPickList">${pickDeckRows(_pickQuery)}</div>
+        <input class="cards-input deck-pick-tags" id="deckPickTags" placeholder="теги через запятую (необязательно)" autocomplete="off">
         <div class="cards-actions">
           <button class="cards-btn" onclick="Cards.pickNewDeck()">${svgIcon('plus')} Новая колода</button>
           <button class="cards-btn" onclick="Cards.closePicker()">Отмена</button>
         </div>
       </div>`;
     m.style.display = 'flex';
+    const inp = $('deckPickSearch');
+    if (inp && !(typeof isTouchDevice === 'function' && isTouchDevice())) inp.focus();
   }
-  function closePicker() { const m = document.getElementById('deckPickerModal'); if (m) m.style.display = 'none'; _pendingNotes = null; }
+  function filterPickDecks(query) {
+    _pickQuery = query || '';
+    const list = $('deckPickList');
+    if (list) list.innerHTML = pickDeckRows(_pickQuery);
+  }
+  function togglePickExpand(id) {
+    if (_pickExpanded.has(id)) _pickExpanded.delete(id);
+    else _pickExpanded.add(id);
+    const list = $('deckPickList');
+    if (list) list.innerHTML = pickDeckRows(_pickQuery);
+  }
+  function closePicker() { const m = document.getElementById('deckPickerModal'); if (m) m.style.display = 'none'; _pendingNotes = null; _pickQuery = ''; _pickExpanded.clear(); }
   async function pickDeck(deckId) {
     if (!_pendingNotes) return;
     const tags = (($('deckPickTags') || {}).value || '').split(/[,\s]+/).map(t => t.trim().replace(/^#/, '')).filter(Boolean);
@@ -2885,6 +2946,20 @@ alter table reviews add column if not exists applied boolean default false;`;
     // Только итальянские колоды: подсказка ведёт в статью словаря, и чужое слово получило бы итальянскую статью в общей базе
     allWords() { return S.notes.filter(inDict).flatMap(n => wordVariants(n).map(w => w.toLowerCase())); }, // для подсказок в поиске
     allTranslations() { return S.notes.filter(inDict).map(n => n.translation || '').filter(Boolean); }, // для подсказок в русском поиске
+    decksForWord(word) {
+      const w = String(word || '').trim().toLowerCase().replace(/’/g, "'");
+      if (!w || !S.notes.length) return [];
+      const seen = new Set(), out = [];
+      S.notes.forEach(n => {
+        if (!inDict(n)) return;
+        if (!wordVariants(n).some(v => v.toLowerCase().replace(/’/g, "'") === w)) return;
+        if (seen.has(n.deck_id)) return;
+        seen.add(n.deck_id);
+        const d = deckById(n.deck_id);
+        if (d) out.push({ id: d.id, name: d.name, path: deckPath(d.id) });
+      });
+      return out;
+    },
     studyAll() { if (window.Auth && !Auth.require('Войдите, чтобы учить карточки')) return; if (currentMode !== 'cards') { currentMode = 'cards'; applyModeUI('cards'); showState('cards'); } (S.loaded ? Promise.resolve() : loadAll()).then(() => study(null, '')); },
     // Сводка для плиток главной: к повторению и новых (в пределах дневного лимита), серия, слова
     async homeSummary() {
@@ -2949,7 +3024,7 @@ alter table reviews add column if not exists applied boolean default false;`;
     selectNote(id, v) { if (v) S.browseSelected.add(id); else S.browseSelected.delete(id); render(); },
     selectAll(v) { S.browseSelected.clear(); if (v) currentNotes().forEach(n => S.browseSelected.add(n.id)); render(); },
     tagSelected, untagSelected, moveSelected, moveSelectedTo, filterMoveDecks, submitDeckName, deleteSelected, editNote, editCurrent, saveNote, closeModal, editItem, saveItem, dropItem, rebuildNote,
-    addEntries, pickDeck, pickNewDeck, closePicker,
+    addEntries, pickDeck, pickNewDeck, closePicker, filterPickDecks, togglePickExpand,
     _state: S, _schedule: schedule, _parseLines: parseLines, _fmt: fmtInterval
   };
 })();

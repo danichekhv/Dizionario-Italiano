@@ -2664,10 +2664,9 @@ function renderEntry(e) {
     const color = TOPIC_COLORS[t];
     if (color && /^#[0-9a-f]{6}$/i.test(color)) {
       const [r, g, b] = [1, 3, 5].map(k => parseInt(color.slice(k, k + 2), 16));
-      tag.style.background = `rgba(${r},${g},${b},0.14)`;
-      tag.style.border = `1px solid rgba(${r},${g},${b},0.45)`;
+      tag.style.background = `rgba(${r},${g},${b},0.13)`;
       tag.style.color = color;
-    } else if (color) { tag.style.color = color; tag.style.borderColor = color; }
+    } else if (color) { tag.style.color = color; }
     tag.textContent = t;
     tag.title = 'Нажмите, чтобы переименовать тег для этого слова';
     tag.onclick = () => window.Auth && Auth.renameTagUi(e.word, e.category, i);
@@ -2677,6 +2676,7 @@ function renderEntry(e) {
   add.className = 'word-tag-add'; add.type = 'button'; add.textContent = '+'; add.title = 'Добавить тег';
   add.onclick = () => window.Auth && Auth.addTagUi(e.word, e.category);
   anchor.after(add);
+  updateDictDeckIndicator(currentDictWord);
   // Для глаголов вместо рода показываем вспомогательный глагол
   // У выражения вместо рода — регистр
   const genderEl = $('wordGender');
@@ -3151,9 +3151,40 @@ function addEntryToDeck() {
   Cards.addEntries([currentDictEntry]);
 }
 
+function updateDictDeckIndicator(word) {
+  const btn = $('dictDeckBtn');
+  document.querySelectorAll('.word-indeck-badge').forEach(x => x.remove());
+  const decks = (word && window.Cards && Cards.decksForWord) ? Cards.decksForWord(word) : [];
+  if (btn) {
+    btn.classList.toggle('in-deck', decks.length > 0);
+    btn.title = decks.length
+      ? `В колоде: ${decks.map(d => d.path).join(', ')} (нажмите, чтобы добавить ещё)`
+      : 'Добавить в колоду карточек';
+  }
+  if (!decks.length) return;
+  const badges = document.querySelector('#resultCard .word-badges');
+  if (!badges) return;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'word-indeck-badge';
+  b.textContent = decks.length === 1 ? `✓ ${decks[0].name}` : `✓ в ${decks.length} колодах`;
+  b.title = decks.length === 1
+    ? `Открыть колоду «${decks[0].path}»`
+    : `В колодах: ${decks.map(d => d.path).join(', ')}`;
+  b.onclick = () => {
+    switchMode('cards');
+    if (window.Cards && Cards.openDeck) Cards.openDeck(decks[0].id);
+  };
+  badges.appendChild(b);
+}
+document.addEventListener('cards:notes-added', () => {
+  if (_currentState === 'result' && currentDictWord) updateDictDeckIndicator(currentDictWord);
+});
+
 function clearUserUiState() {
   _homeRecall = null;
   _homeRecallRevealed = false;
+  updateDictDeckIndicator('');
   const qb = $('qaBtn'); if (qb) qb.style.display = 'none';
   const sm = $('sqlModal'); if (sm) sm.style.display = 'none';
 }

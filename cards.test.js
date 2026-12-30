@@ -289,3 +289,23 @@ test('weekActivity aggregates last 7 days of SRS reviews with today marked last'
   assert.equal(week[4].count, 1);
   assert.equal(week.reduce((s, d) => s + d.count, 0), 3);
 });
+
+test('decksForWord finds decks by main word or alt synonym, ignoring apostrophe variants', async () => {
+  const { Cards } = loadCards({
+    notes: [
+      { ...note('note-1', "l'amico"), alt: ['compagno'] }
+    ],
+    cards: [card('c-1', 'note-1', 'it')]
+  });
+  await Cards.reload();
+
+  const byMain = Cards.decksForWord('L’amico');
+  assert.equal(byMain.length, 1);
+  assert.equal(byMain[0].name, 'Test');
+
+  const byAlt = Cards.decksForWord('compagno');
+  assert.equal(byAlt.length, 1);
+  assert.equal(byAlt[0].id, 'deck-1');
+
+  assert.equal(Cards.decksForWord('assente').length, 0);
+});
